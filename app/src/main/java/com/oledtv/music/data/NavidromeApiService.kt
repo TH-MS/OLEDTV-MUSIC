@@ -123,7 +123,8 @@ interface NavidromeApiService {
 
 data class LyricLine(val timeMs: Long, val text: String)
 
-data class Lyrics(val synced: List<LyricLine> = emptyList(), val plain: String? = null) {
+/** [serverError]: the server could not be asked (network trouble even after retries) - "no lyrics" would be a wrong conclusion. */
+data class Lyrics(val synced: List<LyricLine> = emptyList(), val plain: String? = null, val serverError: Boolean = false) {
     val isEmpty get() = synced.isEmpty() && plain.isNullOrBlank()
     companion object { val EMPTY = Lyrics() }
 }
@@ -284,26 +285,36 @@ class NavidromeRepository(val config: ServerConfig) {
     }
 
     suspend fun lyrics(songId: String, artist: String, title: String): Lyrics {
-        try {
-            val all = api.getLyricsBySongId(songId).unwrap().lyricsList?.structuredLyrics.orEmpty()
-            val synced = all.firstOrNull { it.synced == true && !it.line.isNullOrEmpty() }
-            if (synced != null) {
-                val off = synced.offset ?: 0L
-                return Lyrics(synced = synced.line.orEmpty().map { LyricLine((it.start ?: 0L) + off, it.value.orEmpty().trim()) }
-                    .filter { it.text.isNotEmpty() }.sortedBy { it.timeMs })
+        var serverError = false
+        // A dropped or slow request is retried (0.7 s, then 1.5 s) instead of being mistaken for "this song has no lyrics".
+        suspend fun <T> attempt(block: suspend () -> T): T? {
+            for (i in 0..2) {
+                try { return block() }
+                catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    if (!isTransient(e)) return null
+                    if (i == 2) serverError = true else kotlinx.coroutines.delay(if (i == 0) 700L else 1_500L)
+                }
             }
-            val plain = all.firstOrNull { !it.line.isNullOrEmpty() }
-            if (plain != null) return Lyrics(plain = plain.line.orEmpty().joinToString("\n") { it.value.orEmpty() }.trim())
-        } catch (e: Exception) { if (e is CancellationException) throw e }
+            return null
+        }
 
-        try {
-            val v = api.getLyrics(artist, title).unwrap().lyrics?.value
-            if (!v.isNullOrBlank()) {
-                val parsed = LrcParser.parse(v)
-                return if (parsed.isNotEmpty()) Lyrics(synced = parsed) else Lyrics(plain = v.trim())
-            }
-        } catch (e: Exception) { if (e is CancellationException) throw e }
-        return Lyrics.EMPTY
+        val all = attempt { api.getLyricsBySongId(songId).unwrap().lyricsList?.structuredLyrics.orEmpty() }.orEmpty()
+        val synced = all.firstOrNull { it.synced == true && !it.line.isNullOrEmpty() }
+        if (synced != null) {
+            val off = synced.offset ?: 0L
+            return Lyrics(synced = synced.line.orEmpty().map { LyricLine((it.start ?: 0L) + off, it.value.orEmpty().trim()) }
+                .filter { it.text.isNotEmpty() }.sortedBy { it.timeMs })
+        }
+        val plain = all.firstOrNull { !it.line.isNullOrEmpty() }
+        if (plain != null) return Lyrics(plain = plain.line.orEmpty().joinToString("\n") { it.value.orEmpty() }.trim())
+
+        val v = attempt { api.getLyrics(artist, title).unwrap().lyrics?.value }
+        if (!v.isNullOrBlank()) {
+            val parsed = LrcParser.parse(v)
+            return if (parsed.isNotEmpty()) Lyrics(synced = parsed) else Lyrics(plain = v.trim())
+        }
+        return Lyrics(serverError = serverError)
     }
 
     // URL builders. Cover art uses a deterministic salt so Coil's memory/disk cache keys stay stable.
@@ -325,6 +336,9 @@ class NavidromeRepository(val config: ServerConfig) {
     }
 }
 
+
+/** A transport failure (timeout, reset, DNS...) as opposed to the server answering with an error. Worth retrying. */
+fun isTransient(e: Throwable): Boolean = e is java.io.IOException && e.javaClass != java.io.IOException::class.java
 
 /** True when the failure just means the server cannot be reached (off, wrong address, no network). */
 fun isUnreachable(e: Throwable): Boolean =

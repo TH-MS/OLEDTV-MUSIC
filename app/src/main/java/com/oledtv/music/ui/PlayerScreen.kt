@@ -398,8 +398,16 @@ fun PlayerScreen(repo: NavidromeRepository, manager: PlaybackManager) {
         online = Online.Idle
         if (lyricsHidden) return@produceState
         if (mediaId.isEmpty()) { value = Lyrics.EMPTY; return@produceState }
-        val base = try { repo.lyrics(mediaId, artist, title) } catch (e: CancellationException) { throw e } catch (e: Exception) { Lyrics.EMPTY }
+        var base = try { repo.lyrics(mediaId, artist, title) } catch (e: CancellationException) { throw e } catch (e: Exception) { Lyrics.EMPTY }
         value = base
+        if (base.serverError) {
+            // The server could not be asked (e.g. busy while the song starts): wait and ask once more rather than
+            // concluding there are no lyrics.
+            online = Online.Searching
+            delay(3_000)
+            base = try { repo.lyrics(mediaId, artist, title) } catch (e: CancellationException) { throw e } catch (e: Exception) { Lyrics.EMPTY }
+            value = base
+        }
         // Search online unless the server already has synced lyrics in (what looks like) English.
         val baseEnglishOk = base.synced.isNotEmpty() && !LyricsLang.clearlyNonEnglish(base.synced.joinToString("\n") { it.text })
         if (baseEnglishOk) return@produceState
@@ -424,7 +432,7 @@ fun PlayerScreen(repo: NavidromeRepository, manager: PlaybackManager) {
                     value = Lyrics(synced = r.lines, plain = base.plain); online = Online.Idle
                 } else online = Online.Idle
             }
-            OnlineResult.NotFound -> online = if (base.isEmpty) Online.NotFound else Online.Idle
+            OnlineResult.NotFound -> online = if (base.isEmpty) (if (base.serverError) Online.Failed else Online.NotFound) else Online.Idle
             OnlineResult.Failed -> online = if (base.isEmpty) Online.Failed else Online.Idle
         }
     }

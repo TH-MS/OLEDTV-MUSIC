@@ -39,7 +39,7 @@ class OnlineLyrics private constructor(context: Context) {
         .build()
 
     private fun key(artist: String, title: String, album: String, durSec: Int): String {
-        val raw = "v4|${artist.trim().lowercase()}|${title.trim().lowercase()}|${album.trim().lowercase()}|$durSec"
+        val raw = "v5|${artist.trim().lowercase()}|${title.trim().lowercase()}|${album.trim().lowercase()}|$durSec"
         return MessageDigest.getInstance("SHA-1").digest(raw.toByteArray()).joinToString("") { "%02x".format(it) }
     }
 
@@ -59,7 +59,7 @@ class OnlineLyrics private constructor(context: Context) {
         if (cached != null) return cached
 
         return try {
-            var text = fetch(artist, title, album, durSec)
+            var text = retrying { fetch(artist, title, album, durSec) }
             var secondFailed = false
             // Provider 2: nothing on LRCLIB -> automatically try NetEase before giving up.
             if (text == null) {
@@ -94,30 +94,35 @@ class OnlineLyrics private constructor(context: Context) {
             cands += Cand(s, diff, LyricsLang.looksEnglish(LrcParser.parse(s).joinToString("\n") { it.text }))
         }
 
-        // 1) exact match
-        val get = "https://lrclib.net/api/get".toHttpUrl().newBuilder()
-            .addQueryParameter("artist_name", artist).addQueryParameter("track_name", title)
-            .apply { if (album.isNotBlank()) addQueryParameter("album_name", album) }
-            .apply { if (durSec > 0) addQueryParameter("duration", durSec.toString()) }.build()
-        call(get.toString()).use { r ->
-            if (r.isSuccessful) consider(JsonParser.parseString(r.body?.string().orEmpty()).asJsonObject)
-            else if (r.code != 404) throw IOException("HTTP ${r.code}")
+        /** Exact match then wider search for one spelling of the title; returns an English match straight away. */
+        suspend fun query(t: String): String? {
+            val get = "https://lrclib.net/api/get".toHttpUrl().newBuilder()
+                .addQueryParameter("artist_name", artist).addQueryParameter("track_name", t)
+                .apply { if (album.isNotBlank()) addQueryParameter("album_name", album) }
+                .apply { if (durSec > 0) addQueryParameter("duration", durSec.toString()) }.build()
+            call(get.toString()).use { r ->
+                if (r.isSuccessful) consider(JsonParser.parseString(r.body?.string().orEmpty()).asJsonObject)
+                else if (r.code != 404) throw IOException("HTTP ${r.code}")
+            }
+            if (cands.any { it.english }) return cands.filter { it.english }.minByOrNull { it.diff }!!.text
+            val search = "https://lrclib.net/api/search".toHttpUrl().newBuilder()
+                .addQueryParameter("track_name", t).addQueryParameter("artist_name", artist).build()
+            call(search.toString()).use { r ->
+                if (r.isSuccessful) { for (e in JsonParser.parseString(r.body?.string().orEmpty()).asJsonArray) consider(e.asJsonObject) }
+                else if (r.code != 404) throw IOException("HTTP ${r.code}")
+            }
+            return null
         }
-        if (cands.any { it.english }) return cands.filter { it.english }.minByOrNull { it.diff }!!.text
 
-        // 2) wider search: may list other versions (including an English one) of the same song
-        val search = "https://lrclib.net/api/search".toHttpUrl().newBuilder()
-            .addQueryParameter("track_name", title).addQueryParameter("artist_name", artist).build()
-        call(search.toString()).use { r ->
-            if (r.isSuccessful) { for (e in JsonParser.parseString(r.body?.string().orEmpty()).asJsonArray) consider(e.asJsonObject) }
-            else if (r.code != 404) throw IOException("HTTP ${r.code}")
-        }
+        val clean = cleanTitle(title)
+        query(title)?.let { return it }
+        // Tags like "(Album Version)" / "(Remastered 2011)" are rarely part of the title lyric sites use.
+        if (cands.isEmpty() && clean != title) query(clean)?.let { return it }
         if (cands.isEmpty() && durSec > 0) {
-            // 3) fuzzy fallback: the library may say "Tom Petty" where LRCLIB says "Tom Petty & The Heartbreakers".
-            //    Title-only search; accept only results whose artist overlaps ours AND whose length matches.
+            // Fuzzy fallback: the library may say "Tom Petty" where LRCLIB says "Tom Petty & The Heartbreakers".
+            // Title-only search; accept only results whose artist overlaps ours AND whose length matches.
             fun norm(x: String) = x.lowercase().replace(Regex("[^a-z0-9 ]"), " ").split(' ').filter { it.isNotBlank() && it != "the" && it != "and" }
             val want = norm(artist).toSet()
-            val clean = title.replace(Regex("\\s*[\\(\\[].*?[\\)\\]]"), "").trim().ifBlank { title }
             val fuzzy = "https://lrclib.net/api/search".toHttpUrl().newBuilder().addQueryParameter("track_name", clean).build()
             call(fuzzy.toString()).use { r ->
                 if (r.isSuccessful) {
@@ -132,19 +137,26 @@ class OnlineLyrics private constructor(context: Context) {
         return (cands.filter { it.english }.minByOrNull { it.diff } ?: cands.minByOrNull { it.diff })?.text
     }
 
+    /** One quick retry: the first request after a quiet spell (cold connection) sometimes times out. */
+    private suspend fun <T> retrying(block: suspend () -> T): T =
+        try { block() } catch (e: CancellationException) { throw e } catch (e: Exception) { kotlinx.coroutines.delay(1_500); block() }
+
     /** NetEase Cloud Music (unofficial, best effort): best length-matched synced lyrics, English preferred; null if none. Throws on network errors. */
     private suspend fun fetchNetEase(artist: String, title: String, durSec: Int): String? {
-        val q = "https://music.163.com/api/search/get".toHttpUrl().newBuilder()
-            .addQueryParameter("s", "$artist $title").addQueryParameter("type", "1").addQueryParameter("limit", "6").build()
         val ids = ArrayList<Long>()
-        call(q.toString(), referer = "https://music.163.com/").use { r ->
-            if (!r.isSuccessful) throw IOException("HTTP ${r.code}")
-            val songs = JsonParser.parseString(r.body?.string().orEmpty()).asJsonObject.getAsJsonObject("result")?.getAsJsonArray("songs")
-            if (songs != null) for (e in songs) {
-                val o = e.asJsonObject
-                val d = (o.get("duration")?.takeIf { !it.isJsonNull }?.asDouble ?: 0.0) / 1000.0
-                if (durSec > 0 && d > 0 && kotlin.math.abs(d - durSec) > DUR_TOLERANCE) continue
-                ids += o.get("id").asLong
+        for (t in listOf(title, cleanTitle(title)).distinct()) {
+            if (ids.isNotEmpty()) break
+            val q = "https://music.163.com/api/search/get".toHttpUrl().newBuilder()
+                .addQueryParameter("s", "$artist $t").addQueryParameter("type", "1").addQueryParameter("limit", "6").build()
+            call(q.toString(), referer = "https://music.163.com/").use { r ->
+                if (!r.isSuccessful) throw IOException("HTTP ${r.code}")
+                val songs = JsonParser.parseString(r.body?.string().orEmpty()).asJsonObject.getAsJsonObject("result")?.getAsJsonArray("songs")
+                if (songs != null) for (e in songs) {
+                    val o = e.asJsonObject
+                    val d = (o.get("duration")?.takeIf { !it.isJsonNull }?.asDouble ?: 0.0) / 1000.0
+                    if (durSec > 0 && d > 0 && kotlin.math.abs(d - durSec) > DUR_TOLERANCE) continue
+                    ids += o.get("id").asLong
+                }
             }
         }
         var bestAny: String? = null
@@ -191,14 +203,16 @@ class OnlineLyrics private constructor(context: Context) {
                 if (durSec > 0 && d > 0 && diff > DUR_TOLERANCE) return
                 add(sl, diff)
             }
-            val get = "https://lrclib.net/api/get".toHttpUrl().newBuilder()
-                .addQueryParameter("artist_name", artist).addQueryParameter("track_name", title)
-                .apply { if (album.isNotBlank()) addQueryParameter("album_name", album) }
-                .apply { if (durSec > 0) addQueryParameter("duration", durSec.toString()) }.build()
-            call(get.toString()).use { r -> if (r.isSuccessful) { anySuccess = true; lr(JsonParser.parseString(r.body?.string().orEmpty()).asJsonObject) } }
-            val search = "https://lrclib.net/api/search".toHttpUrl().newBuilder()
-                .addQueryParameter("track_name", title).addQueryParameter("artist_name", artist).build()
-            call(search.toString()).use { r -> if (r.isSuccessful) { anySuccess = true; for (e in JsonParser.parseString(r.body?.string().orEmpty()).asJsonArray) lr(e.asJsonObject) } }
+            for (t in listOf(title, cleanTitle(title)).distinct()) {
+                val get = "https://lrclib.net/api/get".toHttpUrl().newBuilder()
+                    .addQueryParameter("artist_name", artist).addQueryParameter("track_name", t)
+                    .apply { if (album.isNotBlank()) addQueryParameter("album_name", album) }
+                    .apply { if (durSec > 0) addQueryParameter("duration", durSec.toString()) }.build()
+                call(get.toString()).use { r -> if (r.isSuccessful) { anySuccess = true; lr(JsonParser.parseString(r.body?.string().orEmpty()).asJsonObject) } }
+                val search = "https://lrclib.net/api/search".toHttpUrl().newBuilder()
+                    .addQueryParameter("track_name", t).addQueryParameter("artist_name", artist).build()
+                call(search.toString()).use { r -> if (r.isSuccessful) { anySuccess = true; for (e in JsonParser.parseString(r.body?.string().orEmpty()).asJsonArray) lr(e.asJsonObject) } }
+            }
         } catch (e: CancellationException) { throw e } catch (_: Exception) { }
 
         // Second source: NetEase Cloud Music (best effort; any failure is simply ignored).
@@ -244,6 +258,18 @@ class OnlineLyrics private constructor(context: Context) {
     }
 
     companion object {
+        /** Title without trailing tags such as "(Album Version)", "[Explicit]", "- Remastered 2011". */
+        fun cleanTitle(t: String): String {
+            var s = t.trim()
+            while (true) {
+                val n = s.replace(Regex("\\s*[\\(\\[][^\\(\\)\\[\\]]*[\\)\\]]\\s*$"), "").trim()
+                if (n == s || n.isBlank()) break
+                s = n
+            }
+            s = s.replace(Regex("\\s+-\\s+(?:\\d{4}\\s+)?(?:remaster|live|single|album|radio|mono|stereo|edit|version|mix|demo|acoustic|bonus|deluxe|explicit)\\b.*$", RegexOption.IGNORE_CASE), "").trim()
+            return s.ifBlank { t }
+        }
+
         private const val UA = "OLEDTV-Music/1.0 (https://github.com/TH-MS/OLEDTV-MUSIC)"
         private const val DUR_TOLERANCE = 3.0
         private const val NOT_FOUND_TTL_MS = 30L * 24 * 3600 * 1000
