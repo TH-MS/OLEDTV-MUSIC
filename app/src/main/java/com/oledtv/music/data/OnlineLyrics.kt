@@ -266,7 +266,7 @@ class OnlineLyrics private constructor(context: Context) {
                 if (n == s || n.isBlank()) break
                 s = n
             }
-            s = s.replace(Regex("\\s+-\\s+(?:\\d{4}\\s+)?(?:remaster|live|single|album|radio|mono|stereo|edit|version|mix|demo|acoustic|bonus|deluxe|explicit)\\b.*$", RegexOption.IGNORE_CASE), "").trim()
+            s = s.replace(Regex("\\s+-\\s+(?:\\d{4}\\s+)?(?:remaster\\w*|live|single|album|radio|mono|stereo|edit|version|mix|demo|acoustic|bonus|deluxe|explicit)\\b.*$", RegexOption.IGNORE_CASE), "").trim()
             return s.ifBlank { t }
         }
 
