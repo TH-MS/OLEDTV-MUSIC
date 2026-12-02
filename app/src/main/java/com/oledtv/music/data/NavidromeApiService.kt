@@ -1,5 +1,8 @@
 package com.oledtv.music.data
 
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import com.google.gson.annotations.SerializedName
 import kotlinx.coroutines.CancellationException
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -71,10 +74,11 @@ data class AlbumList2Dto(val album: List<AlbumDto>?)
 data class AlbumDto(
     val id: String = "", val name: String = "", val artist: String? = null, val artistId: String? = null,
     val year: Int? = null, val coverArt: String? = null, val songCount: Int? = null, val duration: Int? = null,
+    val sortName: String? = null,
 )
 
 data class AlbumBody(override val status: String?, override val error: SubsonicError?, val album: AlbumWithSongs?) : SubsonicBody
-data class AlbumWithSongs(val id: String?, val name: String?, val artist: String?, val year: Int?, val coverArt: String?, val song: List<SongDto>?)
+data class AlbumWithSongs(val id: String?, val name: String?, val artist: String?, val year: Int?, val coverArt: String?, val song: List<SongDto>?, val sortName: String? = null)
 data class SongDto(
     val id: String = "", val title: String = "", val album: String? = null, val artist: String? = null, val albumId: String? = null,
     val track: Int? = null, val discNumber: Int? = null, val duration: Int? = null, val coverArt: String? = null,
@@ -268,11 +272,33 @@ class NavidromeRepository(val config: ServerConfig) {
             .map { (id, list) -> ArtistDto(id, list.first().artist!!, list.size, null) }
     }
 
-    /** Albums of one album artist sorted by release year ascending (unknown year last). */
+    /**
+     * Albums of one album artist: by release year (unknown last). ONLY albums sharing a year are looked at further:
+     * those with a real "Sort Album" tag come first, in that tag's order (e.g. "1969 A" before "1969 B"); the rest
+     * follow alphabetically. Albums with a unique year keep their place whatever their Sort Album says.
+     */
     suspend fun albumsOf(artistId: String): List<AlbumDto> {
         albumsCache[artistId]?.let { return it }
-        val list = api.getArtist(artistId).unwrap().artist?.album.orEmpty()
-            .sortedWith(compareBy<AlbumDto> { it.year ?: Int.MAX_VALUE }.thenBy { albumSortKey(it.name) })
+        var albums = api.getArtist(artistId).unwrap().artist?.album.orEmpty()
+        val tiedYears = albums.groupBy { it.year }.filterValues { it.size > 1 }.keys
+        if (tiedYears.isNotEmpty()) {
+            // Some servers leave the sort name out of album LISTS; for the tied albums only, ask the album itself.
+            albums = coroutineScope {
+                albums.map { a ->
+                    if (a.year in tiedYears && a.sortName == null) async {
+                        val sn = try { api.getAlbum(a.id).unwrap().album?.sortName } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { null }
+                        a.copy(sortName = sn ?: "")
+                    } else async { a }
+                }.awaitAll()
+            }
+        }
+        // "Real" = present and different from the plain name (servers may echo the name when no tag exists).
+        fun real(a: AlbumDto) = !a.sortName.isNullOrBlank() && !a.sortName.trim().equals(a.name.trim(), ignoreCase = true)
+        val list = albums.sortedWith(
+            compareBy<AlbumDto> { it.year ?: Int.MAX_VALUE }
+                .thenBy { if (it.year in tiedYears && real(it)) 0 else 1 }
+                .thenBy { if (it.year in tiedYears && real(it)) albumSortKey(it.sortName!!) else albumSortKey(it.name) },
+        )
         albumsCache[artistId] = list
         return list
     }
@@ -299,7 +325,8 @@ class NavidromeRepository(val config: ServerConfig) {
             return null
         }
 
-        val all = attempt { api.getLyricsBySongId(songId).unwrap().lyricsList?.structuredLyrics.orEmpty() }.orEmpty()
+        val first = attempt { api.getLyricsBySongId(songId).unwrap().lyricsList?.structuredLyrics.orEmpty() }
+        val all = first.orEmpty()
         val synced = all.firstOrNull { it.synced == true && !it.line.isNullOrEmpty() }
         if (synced != null) {
             val off = synced.offset ?: 0L
@@ -309,7 +336,8 @@ class NavidromeRepository(val config: ServerConfig) {
         val plain = all.firstOrNull { !it.line.isNullOrEmpty() }
         if (plain != null) return Lyrics(plain = plain.line.orEmpty().joinToString("\n") { it.value.orEmpty() }.trim())
 
-        val v = attempt { api.getLyrics(artist, title).unwrap().lyrics?.value }
+        // The old by-name call only matters when the modern one is unsupported; if it answered "none", asking again just costs time.
+        val v = if (first == null && !serverError) attempt { api.getLyrics(artist, title).unwrap().lyrics?.value } else null
         if (!v.isNullOrBlank()) {
             val parsed = LrcParser.parse(v)
             return if (parsed.isNotEmpty()) Lyrics(synced = parsed) else Lyrics(plain = v.trim())

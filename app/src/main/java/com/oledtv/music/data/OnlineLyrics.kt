@@ -3,7 +3,15 @@ package com.oledtv.music.data
 import android.content.Context
 import com.google.gson.JsonParser
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -15,7 +23,9 @@ import okhttp3.Response
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -35,7 +45,7 @@ sealed interface OnlineResult {
 class OnlineLyrics private constructor(context: Context) {
     private val dir = File(context.applicationContext.filesDir, "lyrics").apply { mkdirs() }
     private val http = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS).readTimeout(8, TimeUnit.SECONDS).callTimeout(12, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS).readTimeout(7, TimeUnit.SECONDS).callTimeout(10, TimeUnit.SECONDS)
         .build()
 
     private fun key(artist: String, title: String, album: String, durSec: Int): String {
@@ -43,10 +53,25 @@ class OnlineLyrics private constructor(context: Context) {
         return MessageDigest.getInstance("SHA-1").digest(raw.toByteArray()).joinToString("") { "%02x".format(it) }
     }
 
+    // Lookups run in their own scope so that a song skipped mid-search still finishes (and caches) its answer,
+    // and so that the same song is never searched twice at once (e.g. prefetch + the song actually starting).
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inflight = ConcurrentHashMap<String, Deferred<OnlineResult>>()
+
+    /** Fire-and-forget: warms the cache for the song that plays next, so its lyrics are instant. */
+    fun prefetch(artist: String, title: String, album: String, durationMs: Long) {
+        scope.launch { try { find(artist, title, album, durationMs) } catch (_: Exception) { } }
+    }
+
     suspend fun find(artist: String, title: String, album: String, durationMs: Long): OnlineResult {
         if (title.isBlank()) return OnlineResult.NotFound
         val durSec = (durationMs / 1000).toInt()
         val k = key(artist, title, album, durSec)
+        val job = inflight.getOrPut(k) { scope.async { findUncached(artist, title, album, durSec, k) } }
+        try { return job.await() } finally { if (job.isCompleted) inflight.remove(k, job) }
+    }
+
+    private suspend fun findUncached(artist: String, title: String, album: String, durSec: Int, k: String): OnlineResult {
         val lrc = File(dir, "$k.lrc")
         val none = File(dir, "$k.none")
         val cached = withContext(Dispatchers.IO) {
@@ -59,87 +84,97 @@ class OnlineLyrics private constructor(context: Context) {
         if (cached != null) return cached
 
         return try {
-            var text = retrying { fetch(artist, title, album, durSec) }
-            var secondFailed = false
-            // Provider 2: nothing on LRCLIB -> automatically try NetEase before giving up.
-            if (text == null) {
-                try { text = fetchNetEase(artist, title, durSec) }
-                catch (e: CancellationException) { throw e }
-                catch (_: Exception) { secondFailed = true }
-            }
+            val hit = retrying { search(artist, title, album, durSec) }
+            if (hit.text == null && hit.uncertain) return OnlineResult.Failed // a provider could not be asked: remember nothing
             withContext(Dispatchers.IO) {
-                if (text != null) { lrc.writeText(text); none.delete() }
-                else if (durSec > 0 && !secondFailed) { none.writeText("0") } // only remember "not found" if every provider answered
+                if (hit.text != null) { lrc.writeText(hit.text); none.delete() }
+                else if (durSec > 0) { none.writeText("0") }
                 Unit
             }
-            val lines = text?.let { LrcParser.parse(it) }.orEmpty()
+            val lines = hit.text?.let { LrcParser.parse(it) }.orEmpty()
             if (lines.isNotEmpty()) OnlineResult.Found(lines, LyricsLang.looksEnglish(lines.joinToString("\n") { it.text })) else OnlineResult.NotFound
         } catch (e: CancellationException) { throw e } catch (e: Exception) { OnlineResult.Failed }
     }
 
-    /**
-     * Best synced LRC text, or null when LRCLIB has no usable match. Throws on network errors.
-     * Only versions whose length matches the track are considered, and an English version is preferred
-     * (the same song is sometimes listed in several languages).
-     */
-    private suspend fun fetch(artist: String, title: String, album: String, durSec: Int): String? {
-        data class Cand(val text: String, val diff: Double, val english: Boolean)
-        val cands = ArrayList<Cand>()
-        fun consider(o: com.google.gson.JsonObject) {
-            val s = o.get("syncedLyrics")?.takeIf { !it.isJsonNull }?.asString ?: return
-            if (s.isBlank()) return
-            val d = o.get("duration")?.takeIf { !it.isJsonNull }?.asDouble ?: 0.0
-            val diff = if (durSec > 0 && d > 0) kotlin.math.abs(d - durSec) else 0.0
-            if (durSec > 0 && d > 0 && diff > DUR_TOLERANCE) return
-            cands += Cand(s, diff, LyricsLang.looksEnglish(LrcParser.parse(s).joinToString("\n") { it.text }))
-        }
+    private class Cand(val text: String, val diff: Double, val english: Boolean)
+    private class Hit(val text: String?, val uncertain: Boolean)
 
-        /** Exact match then wider search for one spelling of the title; returns an English match straight away. */
-        suspend fun query(t: String): String? {
-            val get = "https://lrclib.net/api/get".toHttpUrl().newBuilder()
-                .addQueryParameter("artist_name", artist).addQueryParameter("track_name", t)
-                .apply { if (album.isNotBlank()) addQueryParameter("album_name", album) }
-                .apply { if (durSec > 0) addQueryParameter("duration", durSec.toString()) }.build()
-            call(get.toString()).use { r ->
-                if (r.isSuccessful) consider(JsonParser.parseString(r.body?.string().orEmpty()).asJsonObject)
-                else if (r.code != 404) throw IOException("HTTP ${r.code}")
-            }
-            if (cands.any { it.english }) return cands.filter { it.english }.minByOrNull { it.diff }!!.text
-            val search = "https://lrclib.net/api/search".toHttpUrl().newBuilder()
-                .addQueryParameter("track_name", t).addQueryParameter("artist_name", artist).build()
-            call(search.toString()).use { r ->
-                if (r.isSuccessful) { for (e in JsonParser.parseString(r.body?.string().orEmpty()).asJsonArray) consider(e.asJsonObject) }
-                else if (r.code != 404) throw IOException("HTTP ${r.code}")
-            }
-            return null
+    private fun pick(c: List<Cand>): String? = (c.filter { it.english }.minByOrNull { it.diff } ?: c.minByOrNull { it.diff })?.text
+
+    private fun cand(o: com.google.gson.JsonObject, durSec: Int): Cand? {
+        val s = o.get("syncedLyrics")?.takeIf { !it.isJsonNull }?.asString ?: return null
+        if (s.isBlank()) return null
+        val d = o.get("duration")?.takeIf { !it.isJsonNull }?.asDouble ?: 0.0
+        val diff = if (durSec > 0 && d > 0) kotlin.math.abs(d - durSec) else 0.0
+        if (durSec > 0 && d > 0 && diff > DUR_TOLERANCE) return null
+        return Cand(s, diff, LyricsLang.looksEnglish(LrcParser.parse(s).joinToString("\n") { it.text }))
+    }
+
+    private suspend fun lrclibGet(artist: String, t: String, album: String, durSec: Int): List<Cand> {
+        val url = "https://lrclib.net/api/get".toHttpUrl().newBuilder()
+            .addQueryParameter("artist_name", artist).addQueryParameter("track_name", t)
+            .apply { if (album.isNotBlank()) addQueryParameter("album_name", album) }
+            .apply { if (durSec > 0) addQueryParameter("duration", durSec.toString()) }.build()
+        return call(url.toString()).use { r ->
+            if (r.isSuccessful) listOfNotNull(cand(JsonParser.parseString(r.body?.string().orEmpty()).asJsonObject, durSec))
+            else if (r.code == 404) emptyList() else throw IOException("HTTP ${r.code}")
         }
+    }
+
+    /** [fuzzy] false = send our artist (precise); true = title-only search whose results must overlap our artist name. */
+    private suspend fun lrclibSearch(artist: String, t: String, durSec: Int, fuzzy: Boolean = false): List<Cand> {
+        val b = "https://lrclib.net/api/search".toHttpUrl().newBuilder().addQueryParameter("track_name", t)
+        if (!fuzzy) b.addQueryParameter("artist_name", artist)
+        fun norm(x: String) = x.lowercase().replace(Regex("[^a-z0-9 ]"), " ").split(' ').filter { it.isNotBlank() && it != "the" && it != "and" }
+        val want = norm(artist).toSet()
+        return call(b.build().toString()).use { r ->
+            if (r.isSuccessful) {
+                JsonParser.parseString(r.body?.string().orEmpty()).asJsonArray.mapNotNull { e ->
+                    val o = e.asJsonObject
+                    // "Tom Petty" (our library) vs "Tom Petty & The Heartbreakers" (LRCLIB): accept when ours is contained in theirs.
+                    if (fuzzy) {
+                        val a = o.get("artistName")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+                        if (want.isEmpty() || !norm(a).toSet().containsAll(want)) return@mapNotNull null
+                    }
+                    cand(o, durSec)
+                }
+            } else if (r.code == 404) emptyList() else throw IOException("HTTP ${r.code}")
+        }
+    }
+
+    private suspend fun <T> soft(block: suspend () -> T): Result<T> =
+        try { Result.success(block()) } catch (e: CancellationException) { throw e } catch (e: Exception) { Result.failure(e) }
+
+    /**
+     * Tiered for speed. Tier 1 (the checks that nearly always answer): exact + wider LRCLIB search in parallel.
+     * Tier 2, ONLY when tier 1 found nothing: tag-stripped title, fuzzy-artist search and NetEase, all started at
+     * once and read in order of reliability, so the first good answer ends the search and the rest are cancelled.
+     */
+    private suspend fun search(artist: String, title: String, album: String, durSec: Int): Hit = coroutineScope {
+        val getJob = async { lrclibGet(artist, title, album, durSec) }
+        val searchJob = async { lrclibSearch(artist, title, durSec) }
+        val g = getJob.await()
+        if (g.any { it.english }) { coroutineContext.cancelChildren(); return@coroutineScope Hit(pick(g), false) }
+        val tier1 = g + searchJob.await()
+        if (tier1.isNotEmpty()) return@coroutineScope Hit(pick(tier1), false)
 
         val clean = cleanTitle(title)
-        query(title)?.let { return it }
-        // Tags like "(Album Version)" / "(Remastered 2011)" are rarely part of the title lyric sites use.
-        if (cands.isEmpty() && clean != title) query(clean)?.let { return it }
-        if (cands.isEmpty() && durSec > 0) {
-            // Fuzzy fallback: the library may say "Tom Petty" where LRCLIB says "Tom Petty & The Heartbreakers".
-            // Title-only search; accept only results whose artist overlaps ours AND whose length matches.
-            fun norm(x: String) = x.lowercase().replace(Regex("[^a-z0-9 ]"), " ").split(' ').filter { it.isNotBlank() && it != "the" && it != "and" }
-            val want = norm(artist).toSet()
-            val fuzzy = "https://lrclib.net/api/search".toHttpUrl().newBuilder().addQueryParameter("track_name", clean).build()
-            call(fuzzy.toString()).use { r ->
-                if (r.isSuccessful) {
-                    for (e in JsonParser.parseString(r.body?.string().orEmpty()).asJsonArray) {
-                        val o = e.asJsonObject
-                        val a = o.get("artistName")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
-                        if (want.isNotEmpty() && norm(a).toSet().containsAll(want)) consider(o)
-                    }
-                } else if (r.code != 404) throw IOException("HTTP ${r.code}")
-            }
-        }
-        return (cands.filter { it.english }.minByOrNull { it.diff } ?: cands.minByOrNull { it.diff })?.text
+        val cleanJob = if (clean != title) async { soft { lrclibGet(artist, clean, album, durSec) + lrclibSearch(artist, clean, durSec) } } else null
+        val fuzzyJob = if (durSec > 0) async { soft { lrclibSearch(artist, clean, durSec, fuzzy = true) } } else null
+        val neteaseJob = async { soft { fetchNetEase(artist, title, durSec) } }
+        var uncertain = false
+        val cr = cleanJob?.await()
+        if (cr != null) { if (cr.isFailure) uncertain = true else if (cr.getOrThrow().isNotEmpty()) { coroutineContext.cancelChildren(); return@coroutineScope Hit(pick(cr.getOrThrow()), false) } }
+        val fr = fuzzyJob?.await()
+        if (fr != null) { if (fr.isFailure) uncertain = true else if (fr.getOrThrow().isNotEmpty()) { coroutineContext.cancelChildren(); return@coroutineScope Hit(pick(fr.getOrThrow()), false) } }
+        val nr = neteaseJob.await()
+        if (nr.isFailure) uncertain = true
+        Hit(nr.getOrNull(), uncertain)
     }
 
     /** One quick retry: the first request after a quiet spell (cold connection) sometimes times out. */
     private suspend fun <T> retrying(block: suspend () -> T): T =
-        try { block() } catch (e: CancellationException) { throw e } catch (e: Exception) { kotlinx.coroutines.delay(1_500); block() }
+        try { block() } catch (e: CancellationException) { throw e } catch (e: Exception) { kotlinx.coroutines.delay(1_000); block() }
 
     /** NetEase Cloud Music (unofficial, best effort): best length-matched synced lyrics, English preferred; null if none. Throws on network errors. */
     private suspend fun fetchNetEase(artist: String, title: String, durSec: Int): String? {
@@ -159,20 +194,25 @@ class OnlineLyrics private constructor(context: Context) {
                 }
             }
         }
-        var bestAny: String? = null
-        for (id in ids.take(3)) {
-            call("https://music.163.com/api/song/lyric?id=$id&lv=1", referer = "https://music.163.com/").use { r ->
-                if (r.isSuccessful) {
-                    val raw = JsonParser.parseString(r.body?.string().orEmpty()).asJsonObject.getAsJsonObject("lrc")?.get("lyric")?.takeIf { !it.isJsonNull }?.asString
-                    if (!raw.isNullOrBlank()) {
-                        val lines = LrcParser.parse(raw)
-                        if (lines.size >= 4) {
-                            if (LyricsLang.looksEnglish(lines.joinToString("\n") { it.text })) return raw
-                            if (bestAny == null) bestAny = raw
+        // The (up to three) candidate lyric files are fetched at the same time.
+        val raws = coroutineScope {
+            ids.take(3).map { id ->
+                async {
+                    try {
+                        call("https://music.163.com/api/song/lyric?id=$id&lv=1", referer = "https://music.163.com/").use { r ->
+                            if (r.isSuccessful) JsonParser.parseString(r.body?.string().orEmpty()).asJsonObject.getAsJsonObject("lrc")?.get("lyric")?.takeIf { !it.isJsonNull }?.asString else null
                         }
-                    }
+                    } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
                 }
-            }
+            }.awaitAll()
+        }
+        var bestAny: String? = null
+        for (raw in raws) {
+            if (raw.isNullOrBlank()) continue
+            val lines = LrcParser.parse(raw)
+            if (lines.size < 4) continue
+            if (LyricsLang.looksEnglish(lines.joinToString("\n") { it.text })) return raw
+            if (bestAny == null) bestAny = raw
         }
         return bestAny
     }

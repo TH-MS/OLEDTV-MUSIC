@@ -400,17 +400,17 @@ fun PlayerScreen(repo: NavidromeRepository, manager: PlaybackManager) {
         if (mediaId.isEmpty()) { value = Lyrics.EMPTY; return@produceState }
         var base = try { repo.lyrics(mediaId, artist, title) } catch (e: CancellationException) { throw e } catch (e: Exception) { Lyrics.EMPTY }
         value = base
-        if (base.serverError) {
-            // The server could not be asked (e.g. busy while the song starts): wait and ask once more rather than
-            // concluding there are no lyrics.
-            online = Online.Searching
-            delay(3_000)
-            base = try { repo.lyrics(mediaId, artist, title) } catch (e: CancellationException) { throw e } catch (e: Exception) { Lyrics.EMPTY }
-            value = base
+        // Warm the cache for the next song so its lyrics are instant (cheap, off the main thread, never repeated).
+        fun prefetchNext() {
+            val n = player.currentMediaItemIndex + 1
+            if (n >= player.mediaItemCount || player.currentMediaItem?.mediaId != mediaId) return
+            val m = player.getMediaItemAt(n).mediaMetadata
+            val d = (m.extras?.getInt(PlaybackManager.KEY_DURATION_SEC, 0) ?: 0) * 1000L
+            if (d > 0) OnlineLyrics.get(appContext).prefetch(m.artist?.toString().orEmpty(), m.title?.toString().orEmpty(), m.albumTitle?.toString().orEmpty(), d)
         }
         // Search online unless the server already has synced lyrics in (what looks like) English.
         val baseEnglishOk = base.synced.isNotEmpty() && !LyricsLang.clearlyNonEnglish(base.synced.joinToString("\n") { it.text })
-        if (baseEnglishOk) return@produceState
+        if (baseEnglishOk) { prefetchNext(); return@produceState }
         online = Online.Searching
         // The track's own length (from the server) makes matching reliable. Never use the on-screen duration
         // state here: for a moment after a track change it still holds the previous song's length.
@@ -435,6 +435,12 @@ fun PlayerScreen(repo: NavidromeRepository, manager: PlaybackManager) {
             OnlineResult.NotFound -> online = if (base.isEmpty) (if (base.serverError) Online.Failed else Online.NotFound) else Online.Idle
             OnlineResult.Failed -> online = if (base.isEmpty) Online.Failed else Online.Idle
         }
+        // The server could not be asked at the start: ask it once more now (no up-front wait) if we still have nothing.
+        if (base.serverError && (value?.isEmpty ?: true)) {
+            val again = try { repo.lyrics(mediaId, artist, title) } catch (e: CancellationException) { throw e } catch (e: Exception) { Lyrics.EMPTY }
+            if (!again.isEmpty) { value = again; online = Online.Idle }
+        }
+        prefetchNext()
     }
     val lyrics = swapped ?: fetched
     LaunchedEffect(refreshTick) {
