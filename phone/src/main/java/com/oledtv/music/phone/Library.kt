@@ -297,6 +297,16 @@ fun SettingsScreen(
                 androidx.compose.material3.Switch(checked = mobileOnly, onCheckedChange = onMobileOnly)
             }
             val qctx = androidx.compose.ui.platform.LocalContext.current
+            Row(
+                Modifier.fillMaxWidth().clickable { LibrarySync.start(qctx) }.padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Save library on this phone", color = OffWhite, fontSize = 17.sp)
+                    Text("Stores every artist, album, track list and cover so the app and Android Auto open instantly, even with poor signal. Best done on Wi-Fi; repeats daily on Wi-Fi.", color = Dim, fontSize = 12.sp)
+                    if (LibrarySync.status.isNotBlank()) Text(LibrarySync.status, color = Accent, fontSize = 12.sp)
+                }
+            }
             var quality by remember { mutableIntStateOf(Prefs.quality(qctx)) }
             Row(
                 Modifier.fillMaxWidth().clickable {

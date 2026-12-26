@@ -41,6 +41,8 @@ object Prefs {
     fun save(c: Context, cfg: ServerConfig) {
         sp(c).edit().putString("url", cfg.url).putString("user", cfg.username).putString("pass", cfg.password).apply()
     }
+    fun lastSync(c: Context) = sp(c).getLong("lastSync", 0L)
+    fun setLastSync(c: Context, t: Long) { sp(c).edit().putLong("lastSync", t).apply() }
     fun quality(c: Context) = sp(c).getInt("quality", 0)
     fun setQuality(c: Context, v: Int) { sp(c).edit().putInt("quality", v).apply(); StreamQuality.kbps = v }
     fun mobileOnly(c: Context) = sp(c).getBoolean("mobileOnly", false)

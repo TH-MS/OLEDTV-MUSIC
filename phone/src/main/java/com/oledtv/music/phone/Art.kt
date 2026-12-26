@@ -45,6 +45,9 @@ class PhoneApplication : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
         StreamQuality.kbps = Prefs.quality(this)
+        // The car service can start without the app screen ever opening, so apply the mobile-data-only choice here too.
+        NetPolicy.apply(this, Prefs.mobileOnly(this))
+        LibrarySync.startIfDue(this)
         // Warm the artist list in the background so the first screen is instant.
         Thread { try { kotlinx.coroutines.runBlocking { Repos.get(this@PhoneApplication)?.warm() } } catch (_: Exception) { } }.start()
     }
@@ -82,40 +85,105 @@ object ArtHttp {
  * Auto then never has to fetch from the server itself (slow, unauthenticated-looking, often times out - the
  * "blank squares"); each cover is downloaded once at a small size, cached on disk and retried on failure.
  */
+object CoverStore {
+    private val gate = java.util.concurrent.Semaphore(6)
+
+    fun file(ctx: Context, id: String, size: Int): File {
+        val dir = File(ctx.cacheDir, "art").apply { mkdirs() }
+        val name = MessageDigest.getInstance("MD5").digest(id.toByteArray()).joinToString("") { "%02x".format(it) }
+        return File(dir, "${name}_$size.jpg")
+    }
+
+    /** The cached cover, downloading it first if needed. Throws IOException when it cannot be had. */
+    fun get(ctx: Context, repo: NavidromeRepository, id: String, size: Int): File {
+        val f = file(ctx, id, size)
+        if (f.exists() && f.length() > 0L) return f
+        val url = repo.coverArtUrl(id, size) ?: throw FileNotFoundException()
+        gate.acquire()
+        try {
+            if (f.exists() && f.length() > 0L) return f
+            ArtHttp.client.newCall(Request.Builder().url(url).build()).execute().use { r ->
+                if (!r.isSuccessful) throw FileNotFoundException("HTTP ${r.code}")
+                val tmp = File.createTempFile("dl", ".tmp", f.parentFile)
+                try {
+                    tmp.outputStream().use { out -> r.body!!.byteStream().copyTo(out) }
+                    if (tmp.length() == 0L || !tmp.renameTo(f)) throw FileNotFoundException()
+                } finally { tmp.delete() }
+            }
+        } finally { gate.release() }
+        return f
+    }
+}
+
+/**
+ * Hands small cover images to Android Auto (and the notification) as content:// files read from OUR process.
+ * Covers are downloaded once at one small size, kept on disk and retried on failure. Track lists use generated
+ * number tiles (/num/N) instead, which need no network at all.
+ */
 class ArtProvider : ContentProvider() {
     companion object {
         const val AUTH = "com.oledtv.music.phone.art"
-        fun uri(coverId: String?, size: Int): Uri? =
+        const val SIZE = 320
+        fun uri(coverId: String?, size: Int = SIZE): Uri? =
             coverId?.takeIf { it.isNotBlank() }?.let {
-                Uri.Builder().scheme("content").authority(AUTH).appendPath(it).appendQueryParameter("s", size.toString()).build()
+                Uri.Builder().scheme("content").authority(AUTH).appendPath("c").appendPath(it).appendQueryParameter("s", size.toString()).build()
             }
+        fun numberUri(n: Int): Uri = Uri.Builder().scheme("content").authority(AUTH).appendPath("num").appendPath(n.toString()).build()
     }
 
     override fun onCreate() = true
 
-    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
-        val ctx = context ?: throw FileNotFoundException()
-        val id = uri.lastPathSegment ?: throw FileNotFoundException()
-        val size = (uri.getQueryParameter("s")?.toIntOrNull() ?: 300).coerceIn(64, 1000)
-        val dir = File(ctx.cacheDir, "art").apply { mkdirs() }
-        val name = MessageDigest.getInstance("MD5").digest(id.toByteArray()).joinToString("") { "%02x".format(it) }
-        val f = File(dir, "${name}_$size.jpg")
+    private fun numberFile(ctx: Context, n: Int): File {
+        val f = File(File(ctx.cacheDir, "art").apply { mkdirs() }, "num_$n.png")
         if (!f.exists() || f.length() == 0L) {
-            val repo = Repos.get(ctx) ?: throw FileNotFoundException()
-            val url = repo.coverArtUrl(id, size) ?: throw FileNotFoundException()
-            try {
-                ArtHttp.client.newCall(Request.Builder().url(url).build()).execute().use { r ->
-                    if (!r.isSuccessful) throw FileNotFoundException("HTTP ${r.code}")
-                    val tmp = File(dir, "$name.$size.tmp")
-                    tmp.outputStream().use { out -> r.body!!.byteStream().copyTo(out) }
-                    if (tmp.length() == 0L || !tmp.renameTo(f)) throw FileNotFoundException()
-                }
-            } catch (e: IOException) { throw FileNotFoundException(e.message) }
+            val px = 160
+            val bmp = android.graphics.Bitmap.createBitmap(px, px, android.graphics.Bitmap.Config.ARGB_8888)
+            val c = android.graphics.Canvas(bmp)
+            c.drawColor(0xFF2B2B2B.toInt())
+            val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0xFFFFFFFF.toInt(); textAlign = android.graphics.Paint.Align.CENTER
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                textSize = if (n < 100) px * 0.55f else px * 0.4f
+            }
+            c.drawText(n.toString(), px / 2f, px / 2f - (paint.descent() + paint.ascent()) / 2f, paint)
+            val tmp = File.createTempFile("num", ".tmp", f.parentFile)
+            tmp.outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+            tmp.renameTo(f)
         }
-        return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
+        return f
     }
 
-    override fun getType(uri: Uri) = "image/jpeg"
+    /** A plain tile, so a failed download never leaves Auto showing the previous (wrong) cover. */
+    private fun placeholder(ctx: Context): File {
+        val f = File(File(ctx.cacheDir, "art").apply { mkdirs() }, "placeholder.png")
+        if (!f.exists() || f.length() == 0L) {
+            val bmp = android.graphics.Bitmap.createBitmap(64, 64, android.graphics.Bitmap.Config.ARGB_8888)
+            android.graphics.Canvas(bmp).drawColor(0xFF2B2B2B.toInt())
+            val tmp = File.createTempFile("ph", ".tmp", f.parentFile)
+            tmp.outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+            tmp.renameTo(f)
+        }
+        return f
+    }
+
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+        val ctx = context ?: throw FileNotFoundException()
+        val seg = uri.pathSegments
+        val file: File = try {
+            when {
+                seg.size >= 2 && seg[0] == "num" -> numberFile(ctx, seg[1].toIntOrNull() ?: 0)
+                seg.size >= 2 && seg[0] == "c" -> {
+                    val size = (uri.getQueryParameter("s")?.toIntOrNull() ?: SIZE).coerceIn(64, 1000)
+                    val repo = Repos.get(ctx) ?: throw FileNotFoundException()
+                    CoverStore.get(ctx, repo, seg[1], size)
+                }
+                else -> throw FileNotFoundException()
+            }
+        } catch (e: IOException) { placeholder(ctx) }
+        return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+    }
+
+    override fun getType(uri: Uri) = "image/*"
     override fun query(uri: Uri, p: Array<String>?, s: String?, a: Array<String>?, o: String?): Cursor? = null
     override fun insert(uri: Uri, values: ContentValues?): Uri? = null
     override fun delete(uri: Uri, s: String?, a: Array<String>?) = 0

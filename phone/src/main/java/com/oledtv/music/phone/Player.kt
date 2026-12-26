@@ -50,9 +50,9 @@ class PhonePlayer private constructor(private val ctx: Context) {
         const val KEY_TRACK_NO = "trackNo"
         const val KEY_TRACK_TOTAL = "trackTotal"
         const val KEY_DURATION_SEC = "durSec"
-        fun buildItems(repo: NavidromeRepository, album: AlbumDto, songs: List<SongDto>): List<MediaItem> =
+        fun buildItems(repo: NavidromeRepository, album: AlbumDto, songs: List<SongDto>, numbered: Boolean = false): List<MediaItem> =
             songs.mapIndexed { idx, s ->
-                val cover = s.coverArt ?: album.coverArt
+                val cover = s.coverArt ?: album.coverArt ?: album.id.takeIf { it.isNotBlank() }?.let { "al-$it" }
                 MediaItem.Builder()
                     .setMediaId(s.id)
                     .setUri(repo.streamUrl(s.id, StreamQuality.kbps))
@@ -61,7 +61,7 @@ class PhonePlayer private constructor(private val ctx: Context) {
                             .setTitle(s.title)
                             .setArtist(s.artist?.takeIf { it.isNotBlank() } ?: album.artist)
                             .setAlbumTitle(s.album?.takeIf { it.isNotBlank() } ?: album.name)
-                            .setArtworkUri(ArtProvider.uri(cover, 600))
+                            .setArtworkUri(if (numbered) ArtProvider.numberUri(idx + 1) else ArtProvider.uri(cover, ArtProvider.SIZE))
                             .setIsPlayable(true)
                             .setIsBrowsable(false)
                             .setExtras(Bundle().apply {
@@ -97,10 +97,10 @@ class PhonePlayer private constructor(private val ctx: Context) {
     val nowSongId: String? get() = item?.mediaId
 
     init {
-        val http = DefaultHttpDataSource.Factory()
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(20_000)
-            .setAllowCrossProtocolRedirects(true)
+        // One pooled OkHttp client (kept-alive connections, no new TCP/TLS handshake per song) with short timeouts,
+        // so a dead connection is replaced in seconds rather than after 15-20 s.
+        val streamClient = ArtHttp.client.newBuilder().connectTimeout(6, java.util.concurrent.TimeUnit.SECONDS).readTimeout(10, java.util.concurrent.TimeUnit.SECONDS).build()
+        val http = androidx.media3.datasource.okhttp.OkHttpDataSource.Factory(streamClient)
         val sources = DefaultMediaSourceFactory(DefaultDataSource.Factory(ctx, http))
             .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(10))
         // Start quickly and stop hoarding bandwidth after ~40 s of audio, so browsing and cover art are not starved.
@@ -201,6 +201,7 @@ class PhonePlayer private constructor(private val ctx: Context) {
 class PlaybackService : MediaLibraryService() {
     private var session: MediaLibrarySession? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val albumById = java.util.concurrent.ConcurrentHashMap<String, AlbumDto>()
     private val albumOfSong = java.util.concurrent.ConcurrentHashMap<String, AlbumDto>()
     private fun repo(): NavidromeRepository? = Repos.get(this)
 
@@ -235,17 +236,17 @@ class PlaybackService : MediaLibraryService() {
                 try {
                     val items: List<MediaItem> = when {
                         parentId == "root" -> repo.artists().map {
-                            folder("artist:${it.id}", it.name, it.albumCount?.let { n -> "$n albums" }, it.coverArt?.let { c -> ArtProvider.uri(c, 256)?.toString() }, MediaMetadata.MEDIA_TYPE_ARTIST)
+                            folder("artist:${it.id}", it.name, it.albumCount?.let { n -> "$n albums" }, it.coverArt?.let { c -> ArtProvider.uri(c, ArtProvider.SIZE)?.toString() }, MediaMetadata.MEDIA_TYPE_ARTIST)
                         }
-                        parentId.startsWith("artist:") -> repo.albumsOf(parentId.removePrefix("artist:")).map {
-                            folder("album:${it.id}", it.name, it.artist, it.coverArt?.let { c -> ArtProvider.uri(c, 256)?.toString() }, MediaMetadata.MEDIA_TYPE_ALBUM)
+                        parentId.startsWith("artist:") -> repo.albumsOf(parentId.removePrefix("artist:")).onEach { albumById[it.id] = it }.map {
+                            folder("album:${it.id}", it.name, it.artist, it.coverArt?.let { c -> ArtProvider.uri(c, ArtProvider.SIZE)?.toString() }, MediaMetadata.MEDIA_TYPE_ALBUM)
                         }
                         parentId.startsWith("album:") -> {
                             val id = parentId.removePrefix("album:")
-                            val album = AlbumDto(id = id, name = "")
+                            val album = albumById[id] ?: AlbumDto(id = id, name = "")
                             val songs = repo.songsOf(id)
                             songs.forEach { albumOfSong[it.id] = album }
-                            PhonePlayer.buildItems(repo, album, songs)
+                            PhonePlayer.buildItems(repo, album, songs, numbered = true)
                         }
                         else -> emptyList()
                     }
