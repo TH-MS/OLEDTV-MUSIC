@@ -53,7 +53,7 @@ object LibrarySync {
         coroutineScope {
             artists.map { a ->
                 async { gate.withPermit {
-                    try { synchronized(albums) { albums += repo.albumsOf(a.id) } } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { }
+                    try { val got = repo.albumsOf(a.id); synchronized(albums) { albums += got } } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { }
                     val n = done.incrementAndGet()
                     if (n % 10 == 0) status = "Saving library: albums $n/${artists.size} artists"
                 } }
