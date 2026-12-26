@@ -149,19 +149,15 @@ fun ArtistScreen(repo: NavidromeRepository, artist: ArtistDto, onBack: () -> Uni
         when (val l = load) {
             Load.Loading -> Centered { CircularProgressIndicator(color = Accent) }
             is Load.Err -> ErrorPane(l.message) { reload++ }
-            is Load.Ok -> LazyVerticalGrid(
-                columns = GridCells.Fixed(2),
-                contentPadding = PaddingValues(16.dp),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
-                modifier = Modifier.fillMaxSize(),
-            ) {
+            is Load.Ok -> LazyColumn(Modifier.fillMaxSize()) {
                 items(l.value.size) { i ->
                     val a = l.value[i]
-                    Column(Modifier.clickable { onOpen(l.value, i) }) {
-                        Cover(repo.coverArtUrl(a.coverArt, 400), a.name, Modifier.fillMaxWidth().aspectRatio(1f))
-                        Text(a.name, color = OffWhite, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
-                        Text(a.year?.toString() ?: "Unknown year", color = Dim, fontSize = 13.sp)
+                    Row(Modifier.fillMaxWidth().clickable { onOpen(l.value, i) }.padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Cover(repo.coverArtUrl(a.coverArt, 120), a.name, Modifier.size(48.dp), 24.dp)
+                        Column(Modifier.padding(start = 14.dp)) {
+                            Text(a.name, color = OffWhite, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(a.year?.toString() ?: "Unknown year", color = Dim, fontSize = 13.sp)
+                        }
                     }
                 }
             }
@@ -299,6 +295,22 @@ fun SettingsScreen(
                     if (mobileOnly && NetPolicy.status.isNotBlank()) Text(NetPolicy.status, color = Accent, fontSize = 12.sp)
                 }
                 androidx.compose.material3.Switch(checked = mobileOnly, onCheckedChange = onMobileOnly)
+            }
+            val qctx = androidx.compose.ui.platform.LocalContext.current
+            var quality by remember { mutableIntStateOf(Prefs.quality(qctx)) }
+            Row(
+                Modifier.fillMaxWidth().clickable {
+                    val opts = StreamQuality.options
+                    quality = opts[(opts.indexOf(quality) + 1) % opts.size]
+                    Prefs.setQuality(qctx, quality)
+                }.padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Streaming quality", color = OffWhite, fontSize = 17.sp)
+                    Text("Tap to change. Lighter settings start sooner on mobile data. Applies to songs queued from now on.", color = Dim, fontSize = 12.sp)
+                }
+                Text(StreamQuality.label(quality), color = Accent, fontSize = 13.sp, modifier = Modifier.padding(start = 8.dp))
             }
         }
     }

@@ -10,12 +10,18 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
+        android:name=".PhoneApplication"
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"
         android:label="OLED Music"
         android:supportsRtl="true"
         android:usesCleartextTraffic="true"
         android:theme="@style/Theme.OledPhone">
+
+        <provider
+            android:name=".ArtProvider"
+            android:authorities="com.oledtv.music.phone.art"
+            android:exported="true" />
 
         <!-- Tells Android Auto this is a media app. -->
         <meta-data

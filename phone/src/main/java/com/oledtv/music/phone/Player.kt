@@ -19,6 +19,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
@@ -54,13 +55,13 @@ class PhonePlayer private constructor(private val ctx: Context) {
                 val cover = s.coverArt ?: album.coverArt
                 MediaItem.Builder()
                     .setMediaId(s.id)
-                    .setUri(repo.streamUrl(s.id))
+                    .setUri(repo.streamUrl(s.id, StreamQuality.kbps))
                     .setMediaMetadata(
                         MediaMetadata.Builder()
                             .setTitle(s.title)
                             .setArtist(s.artist?.takeIf { it.isNotBlank() } ?: album.artist)
                             .setAlbumTitle(s.album?.takeIf { it.isNotBlank() } ?: album.name)
-                            .setArtworkUri(repo.coverArtUrl(cover, 500)?.let { Uri.parse(it) })
+                            .setArtworkUri(ArtProvider.uri(cover, 600))
                             .setIsPlayable(true)
                             .setIsBrowsable(false)
                             .setExtras(Bundle().apply {
@@ -102,7 +103,13 @@ class PhonePlayer private constructor(private val ctx: Context) {
             .setAllowCrossProtocolRedirects(true)
         val sources = DefaultMediaSourceFactory(DefaultDataSource.Factory(ctx, http))
             .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(10))
+        // Start quickly and stop hoarding bandwidth after ~40 s of audio, so browsing and cover art are not starved.
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(20_000, 40_000, 1_000, 2_500)
+            .setBackBuffer(0, false)
+            .build()
         player = ExoPlayer.Builder(ctx)
+            .setLoadControl(loadControl)
             .setMediaSourceFactory(sources)
             .setAudioAttributes(
                 AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(),
@@ -195,13 +202,7 @@ class PlaybackService : MediaLibraryService() {
     private var session: MediaLibrarySession? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val albumOfSong = java.util.concurrent.ConcurrentHashMap<String, AlbumDto>()
-    private var repoCache: Pair<ServerConfig, NavidromeRepository>? = null
-
-    private fun repo(): NavidromeRepository? {
-        val cfg = Prefs.load(this) ?: return null
-        repoCache?.let { if (it.first == cfg) return it.second }
-        return NavidromeRepository(cfg).also { repoCache = cfg to it }
-    }
+    private fun repo(): NavidromeRepository? = Repos.get(this)
 
     private fun folder(id: String, title: String, subtitle: String?, art: String?, type: Int) = MediaItem.Builder()
         .setMediaId(id)
@@ -234,10 +235,10 @@ class PlaybackService : MediaLibraryService() {
                 try {
                     val items: List<MediaItem> = when {
                         parentId == "root" -> repo.artists().map {
-                            folder("artist:${it.id}", it.name, it.albumCount?.let { n -> "$n albums" }, repo.coverArtUrl(it.coverArt, 300), MediaMetadata.MEDIA_TYPE_ARTIST)
+                            folder("artist:${it.id}", it.name, it.albumCount?.let { n -> "$n albums" }, it.coverArt?.let { c -> ArtProvider.uri(c, 256)?.toString() }, MediaMetadata.MEDIA_TYPE_ARTIST)
                         }
                         parentId.startsWith("artist:") -> repo.albumsOf(parentId.removePrefix("artist:")).map {
-                            folder("album:${it.id}", it.name, it.artist, repo.coverArtUrl(it.coverArt, 300), MediaMetadata.MEDIA_TYPE_ALBUM)
+                            folder("album:${it.id}", it.name, it.artist, it.coverArt?.let { c -> ArtProvider.uri(c, 256)?.toString() }, MediaMetadata.MEDIA_TYPE_ALBUM)
                         }
                         parentId.startsWith("album:") -> {
                             val id = parentId.removePrefix("album:")
@@ -292,12 +293,13 @@ class PlaybackService : MediaLibraryService() {
     private fun resolve(repo: NavidromeRepository?, items: List<MediaItem>): List<MediaItem> =
         items.map { m ->
             if (repo != null && m.localConfiguration == null && !m.mediaId.contains(':'))
-                m.buildUpon().setUri(repo.streamUrl(m.mediaId)).build()
+                m.buildUpon().setUri(repo.streamUrl(m.mediaId, StreamQuality.kbps)).build()
             else m
         }
 
     override fun onCreate() {
         super.onCreate()
+        StreamQuality.kbps = Prefs.quality(this)
         val open = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),

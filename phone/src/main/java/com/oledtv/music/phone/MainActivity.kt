@@ -41,6 +41,8 @@ object Prefs {
     fun save(c: Context, cfg: ServerConfig) {
         sp(c).edit().putString("url", cfg.url).putString("user", cfg.username).putString("pass", cfg.password).apply()
     }
+    fun quality(c: Context) = sp(c).getInt("quality", 0)
+    fun setQuality(c: Context, v: Int) { sp(c).edit().putInt("quality", v).apply(); StreamQuality.kbps = v }
     fun mobileOnly(c: Context) = sp(c).getBoolean("mobileOnly", false)
     fun setMobileOnly(c: Context, v: Boolean) { sp(c).edit().putBoolean("mobileOnly", v).apply() }
 }
@@ -88,7 +90,7 @@ fun PhoneApp() {
         SettingsScreen(null, null, mobileOnly, onMobileOnly, onSaved = { Prefs.save(ctx, it); config = it }, onBack = null)
         return
     }
-    val repo = remember(cfg) { NavidromeRepository(cfg) }
+    val repo = remember(cfg) { Repos.get(ctx, cfg) }
     val pp = remember { PhonePlayer.get(ctx) }
     val stack = remember { mutableStateListOf<Route>(Route.Artists) }
     fun push(r: Route) { stack.add(r) }

@@ -1,6 +1,7 @@
 package com.oledtv.music.data
 
 import kotlinx.coroutines.async
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import com.google.gson.annotations.SerializedName
@@ -157,7 +158,36 @@ object LrcParser {
 
 // ───────────────────────── Repository ─────────────────────────
 
-class NavidromeRepository(val config: ServerConfig) {
+class NavidromeRepository(val config: ServerConfig, private val cacheDir: java.io.File? = null) {
+
+    /** Retries a failed API call a couple of times with a short pause: mobile links drop single requests. */
+    private val retryInterceptor = Interceptor { chain ->
+        var attempt = 0
+        while (true) {
+            try { return@Interceptor chain.proceed(chain.request()) }
+            catch (e: IOException) {
+                if (chain.call().isCanceled() || ++attempt >= 3) throw e
+                try { Thread.sleep(300L * attempt) } catch (_: InterruptedException) { throw e }
+            }
+        }
+        @Suppress("UNREACHABLE_CODE") throw IOException("unreachable")
+    }
+
+    private val bg = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+    private val gson = com.google.gson.Gson()
+    private fun safe(id: String) = id.replace(Regex("[^A-Za-z0-9_-]"), "_")
+    private fun <T> diskRead(name: String, type: java.lang.reflect.Type): T? {
+        val d = cacheDir ?: return null
+        return try { val f = java.io.File(d, name); if (f.exists()) gson.fromJson<T>(f.readText(), type) else null } catch (e: Exception) { null }
+    }
+    private fun diskWrite(name: String, value: Any) {
+        val d = cacheDir ?: return
+        try { d.mkdirs(); java.io.File(d, name).writeText(gson.toJson(value)) } catch (_: Exception) { }
+    }
+    private val artistsType = object : com.google.gson.reflect.TypeToken<List<ArtistDto>>() {}.type
+    private val albumsType = object : com.google.gson.reflect.TypeToken<List<AlbumDto>>() {}.type
+    private val songsType = object : com.google.gson.reflect.TypeToken<List<SongDto>>() {}.type
+
 
     private val authInterceptor = Interceptor { chain ->
         val req = chain.request()
@@ -168,8 +198,9 @@ class NavidromeRepository(val config: ServerConfig) {
     }
 
     private val http = OkHttpClient.Builder()
+        .addInterceptor(retryInterceptor)
         .addInterceptor(authInterceptor)
-        .connectTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(if (cacheDir != null) 8 else 15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
@@ -187,9 +218,18 @@ class NavidromeRepository(val config: ServerConfig) {
     private val songsCache = HashMap<String, List<SongDto>>()
 
     // Synchronous peeks: screens start with cached data already in hand (no "Loading" frame).
-    fun cachedArtists(): List<ArtistDto>? = artistsCache
+    // With a cache folder, a copy kept on the device is shown instantly and quietly refreshed in the background.
+    fun cachedArtists(): List<ArtistDto>? = artistsCache ?: diskRead<List<ArtistDto>>("artists.json", artistsType)
+        ?.takeIf { it.isNotEmpty() }?.also { artistsCache = it; bg.launch { try { refetchArtists() } catch (_: Exception) { } } }
     fun cachedAlbums(artistId: String): List<AlbumDto>? = albumsCache[artistId]
+        ?: diskRead<List<AlbumDto>>("albums_${safe(artistId)}.json", albumsType)?.takeIf { it.isNotEmpty() }
+            ?.also { albumsCache[artistId] = it; bg.launch { try { refetchAlbums(artistId) } catch (_: Exception) { } } }
     fun cachedSongs(albumId: String): List<SongDto>? = songsCache[albumId]
+        ?: diskRead<List<SongDto>>("songs_${safe(albumId)}.json", songsType)?.takeIf { it.isNotEmpty() }
+            ?.also { songsCache[albumId] = it; bg.launch { try { refetchSongs(albumId) } catch (_: Exception) { } } }
+
+    /** Warms the artist list (and its on-device copy) so the first screen is instant. */
+    suspend fun warm() { try { artists() } catch (_: Exception) { } }
 
     private fun <T : SubsonicBody> SubsonicResponse<T>.unwrap(): T {
         val body = response ?: throw IOException("Empty server response")
@@ -216,6 +256,7 @@ class NavidromeRepository(val config: ServerConfig) {
         } catch (e: kotlinx.coroutines.CancellationException) { throw e
         } catch (e: IOException) { if (!scanned && isUnreachable(e)) throw e }
         artistsCache = null; albumsCache.clear(); songsCache.clear()
+        cacheDir?.listFiles()?.forEach { it.delete() }
         val after = snapshot()
         val parts = ArrayList<String>()
         (after.artists - before.artists).takeIf { it > 0 }?.let { parts += if (it == 1) "1 new artist" else "$it new artists" }
@@ -248,12 +289,17 @@ class NavidromeRepository(val config: ServerConfig) {
 
     /** Album Artists only, alphabetical. */
     suspend fun artists(): List<ArtistDto> {
-        artistsCache?.let { return it }
+        cachedArtists()?.let { return it }
+        return refetchArtists()
+    }
+
+    private suspend fun refetchArtists(): List<ArtistDto> {
         val primary = api.getArtists().unwrap().artists?.index.orEmpty()
             .flatMap { it.artist.orEmpty() }
         val result = primary.ifEmpty { artistsFromAlbumList() }
             .sortedBy { artistSortKey(it.name) }
         artistsCache = result
+        diskWrite("artists.json", result)
         return result
     }
 
@@ -278,7 +324,13 @@ class NavidromeRepository(val config: ServerConfig) {
      * follow alphabetically. Albums with a unique year keep their place whatever their Sort Album says.
      */
     suspend fun albumsOf(artistId: String): List<AlbumDto> {
-        albumsCache[artistId]?.let { return it }
+        cachedAlbums(artistId)?.let { return it }
+        return refetchAlbums(artistId)
+    }
+
+    private val tieGate = kotlinx.coroutines.sync.Semaphore(4)
+
+    private suspend fun refetchAlbums(artistId: String): List<AlbumDto> {
         var albums = api.getArtist(artistId).unwrap().artist?.album.orEmpty()
         val tiedYears = albums.groupBy { it.year }.filterValues { it.size > 1 }.keys
         if (tiedYears.isNotEmpty()) {
@@ -286,7 +338,7 @@ class NavidromeRepository(val config: ServerConfig) {
             albums = coroutineScope {
                 albums.map { a ->
                     if (a.year in tiedYears && a.sortName == null) async {
-                        val sn = try { api.getAlbum(a.id).unwrap().album?.sortName } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { null }
+                        val sn = try { tieGate.withPermit { kotlinx.coroutines.withTimeoutOrNull(5_000) { api.getAlbum(a.id).unwrap().album?.sortName } } } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { null }
                         a.copy(sortName = sn ?: "")
                     } else async { a }
                 }.awaitAll()
@@ -300,13 +352,19 @@ class NavidromeRepository(val config: ServerConfig) {
                 .thenBy { if (it.year in tiedYears && real(it)) albumSortKey(it.sortName!!) else albumSortKey(it.name) },
         )
         albumsCache[artistId] = list
+        diskWrite("albums_${safe(artistId)}.json", list)
         return list
     }
 
     suspend fun songsOf(albumId: String): List<SongDto> {
-        songsCache[albumId]?.let { return it }
+        cachedSongs(albumId)?.let { return it }
+        return refetchSongs(albumId)
+    }
+
+    private suspend fun refetchSongs(albumId: String): List<SongDto> {
         val list = layoutTracks(api.getAlbum(albumId).unwrap().album?.song.orEmpty()).map { it.song }
         songsCache[albumId] = list
+        if (list.isNotEmpty()) diskWrite("songs_${safe(albumId)}.json", list)
         return list
     }
 
@@ -353,8 +411,10 @@ class NavidromeRepository(val config: ServerConfig) {
         return b.build().toString()
     }
 
-    fun streamUrl(songId: String): String =
-        urlFor("rest/stream.view", SubsonicAuth.params(config.username, config.password), mapOf("id" to songId))
+    /** [maxKbps] > 0 asks the server for an MP3 at that bit rate (lighter on mobile data); 0 = original file. */
+    fun streamUrl(songId: String, maxKbps: Int = 0): String =
+        urlFor("rest/stream.view", SubsonicAuth.params(config.username, config.password),
+            if (maxKbps > 0) mapOf("id" to songId, "maxBitRate" to maxKbps.toString(), "format" to "mp3") else mapOf("id" to songId))
 
     fun coverArtUrl(coverArtId: String?, sizePx: Int): String? {
         if (coverArtId.isNullOrBlank()) return null
