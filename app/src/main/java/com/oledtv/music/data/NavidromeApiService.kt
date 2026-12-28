@@ -159,7 +159,7 @@ object LrcParser {
 
 // ───────────────────────── Repository ─────────────────────────
 
-class NavidromeRepository(val config: ServerConfig, private val cacheDir: java.io.File? = null) {
+class NavidromeRepository(val config: ServerConfig, private val cacheDir: java.io.File? = null, private val rewrite: Interceptor? = null) {
 
     /** Retries a failed API call a couple of times with a short pause: mobile links drop single requests. */
     private val retryInterceptor = Interceptor { chain ->
@@ -200,6 +200,7 @@ class NavidromeRepository(val config: ServerConfig, private val cacheDir: java.i
 
     private val http = OkHttpClient.Builder()
         .addInterceptor(retryInterceptor)
+        .apply { rewrite?.let { addInterceptor(it) } }
         .addInterceptor(authInterceptor)
         .connectTimeout(if (cacheDir != null) 8 else 15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)

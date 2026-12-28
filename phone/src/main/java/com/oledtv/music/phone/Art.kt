@@ -29,7 +29,7 @@ object Repos {
         cur?.let { if (it.first == cfg) return it.second }
         val dir = File(ctx.applicationContext.filesDir, "lib_" + MessageDigest.getInstance("MD5")
             .digest((cfg.url + cfg.username).toByteArray()).joinToString("") { "%02x".format(it) }.take(8))
-        return NavidromeRepository(cfg, dir).also { cur = cfg to it }
+        return NavidromeRepository(cfg, dir, Endpoint.interceptor).also { cur = cfg to it }
     }
     fun get(ctx: Context): NavidromeRepository? = Prefs.load(ctx)?.let { get(ctx, it) }
 }
@@ -47,6 +47,7 @@ class PhoneApplication : Application(), ImageLoaderFactory {
         StreamQuality.kbps = Prefs.quality(this)
         // The car service can start without the app screen ever opening, so apply the mobile-data-only choice here too.
         NetPolicy.apply(this, Prefs.mobileOnly(this))
+        Endpoint.configure(this)
         LibrarySync.startIfDue(this)
         // Warm the artist list in the background so the first screen is instant.
         Thread { try { kotlinx.coroutines.runBlocking { Repos.get(this@PhoneApplication)?.warm() } } catch (_: Exception) { } }.start()
@@ -77,6 +78,7 @@ object ArtHttp {
             }
             @Suppress("UNREACHABLE_CODE") throw IOException("unreachable")
         }
+        .addInterceptor(Endpoint.interceptor)
         .build()
 }
 
@@ -123,7 +125,9 @@ object CoverStore {
 class ArtProvider : ContentProvider() {
     companion object {
         const val AUTH = "com.oledtv.music.phone.art"
-        const val SIZE = 320
+        /** Small thumbnails (fast, ~6 KB) for every list; NOW is for the playing track, shown instantly from the thumbnail if the big one is not saved yet. */
+        const val SIZE = 160
+        const val NOW = 320
         fun uri(coverId: String?, size: Int = SIZE): Uri? =
             coverId?.takeIf { it.isNotBlank() }?.let {
                 Uri.Builder().scheme("content").authority(AUTH).appendPath("c").appendPath(it).appendQueryParameter("s", size.toString()).build()
@@ -175,7 +179,13 @@ class ArtProvider : ContentProvider() {
                 seg.size >= 2 && seg[0] == "c" -> {
                     val size = (uri.getQueryParameter("s")?.toIntOrNull() ?: SIZE).coerceIn(64, 1000)
                     val repo = Repos.get(ctx) ?: throw FileNotFoundException()
-                    CoverStore.get(ctx, repo, seg[1], size)
+                    val big = CoverStore.file(ctx, seg[1], size)
+                    val small = CoverStore.file(ctx, seg[1], SIZE)
+                    if (size > SIZE && !(big.exists() && big.length() > 0L) && small.exists() && small.length() > 0L) {
+                        // Show what we already have right now; fetch the larger one quietly for next time.
+                        Thread { try { CoverStore.get(ctx, repo, seg[1], size) } catch (_: Exception) { } }.start()
+                        small
+                    } else CoverStore.get(ctx, repo, seg[1], size)
                 }
                 else -> throw FileNotFoundException()
             }

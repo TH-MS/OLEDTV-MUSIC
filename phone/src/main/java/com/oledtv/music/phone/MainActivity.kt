@@ -33,20 +33,56 @@ import com.oledtv.music.data.ServerConfig
 
 object Prefs {
     private fun sp(c: Context) = c.getSharedPreferences("oled_phone", Context.MODE_PRIVATE)
+    private fun isPrivate(u: String): Boolean {
+        val host = u.substringAfter("://").substringBefore('/').substringBefore(':')
+        return host.matches(Regex("""\d{1,3}(\.\d{1,3}){3}""")) || host == "localhost" || host.endsWith(".local") || !host.contains('.')
+    }
+
+    /** Adds http:// or https:// when the user typed a bare address. Home-style addresses get http, public names https. */
+    fun normalize(raw: String): String {
+        val t = raw.trim().trimEnd('/')
+        if (t.isEmpty() || t.contains("://")) return t
+        val hostPort = t.substringBefore('/')
+        val hasPort = hostPort.contains(':') && !hostPort.endsWith(":443")
+        return (if (isPrivate(t) || hasPort) "http://" else "https://") + t
+    }
+
+    // An address saved by the older single-address version becomes Home if it looks like a LAN address, else Remote.
+    fun home(c: Context): String {
+        val s = sp(c)
+        if (s.contains("home") || s.contains("remote")) return s.getString("home", "").orEmpty()
+        val old = s.getString("url", null) ?: return ""
+        return if (isPrivate(old)) old else ""
+    }
+    fun remote(c: Context): String {
+        val s = sp(c)
+        if (s.contains("home") || s.contains("remote")) return s.getString("remote", "").orEmpty()
+        val old = s.getString("url", null) ?: return ""
+        return if (isPrivate(old)) "" else old
+    }
+
+    /** The address everything is "logically" addressed to: Home if saved, otherwise Remote. */
     fun load(c: Context): ServerConfig? {
         val s = sp(c)
-        val url = s.getString("url", null) ?: return null
+        val url = (home(c).ifBlank { remote(c) }).ifBlank { s.getString("url", null).orEmpty() }
+        if (url.isBlank()) return null
         return ServerConfig(url, s.getString("user", "").orEmpty(), s.getString("pass", "").orEmpty())
     }
     fun save(c: Context, cfg: ServerConfig) {
         sp(c).edit().putString("url", cfg.url).putString("user", cfg.username).putString("pass", cfg.password).apply()
+    }
+    fun saveConnections(c: Context, home: String, remote: String, user: String, pass: String) {
+        val h = normalize(home); val r = normalize(remote)
+        sp(c).edit().putString("home", h).putString("remote", r).putString("url", h.ifBlank { r })
+            .putString("user", user).putString("pass", pass).apply()
+        Endpoint.configure(c)
     }
     fun lastSync(c: Context) = sp(c).getLong("lastSync", 0L)
     fun setLastSync(c: Context, t: Long) { sp(c).edit().putLong("lastSync", t).apply() }
     fun quality(c: Context) = sp(c).getInt("quality", 0)
     fun setQuality(c: Context, v: Int) { sp(c).edit().putInt("quality", v).apply(); StreamQuality.kbps = v }
     fun mobileOnly(c: Context) = sp(c).getBoolean("mobileOnly", false)
-    fun setMobileOnly(c: Context, v: Boolean) { sp(c).edit().putBoolean("mobileOnly", v).apply() }
+    fun setMobileOnly(c: Context, v: Boolean) { sp(c).edit().putBoolean("mobileOnly", v).apply(); Endpoint.configure(c) }
 }
 
 sealed interface Route {

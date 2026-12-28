@@ -61,7 +61,7 @@ class PhonePlayer private constructor(private val ctx: Context) {
                             .setTitle(s.title)
                             .setArtist(s.artist?.takeIf { it.isNotBlank() } ?: album.artist)
                             .setAlbumTitle(s.album?.takeIf { it.isNotBlank() } ?: album.name)
-                            .setArtworkUri(if (numbered) ArtProvider.numberUri(idx + 1) else ArtProvider.uri(cover, ArtProvider.SIZE))
+                            .setArtworkUri(if (numbered) ArtProvider.numberUri(idx + 1) else ArtProvider.uri(cover, ArtProvider.NOW))
                             .setIsPlayable(true)
                             .setIsBrowsable(false)
                             .setExtras(Bundle().apply {

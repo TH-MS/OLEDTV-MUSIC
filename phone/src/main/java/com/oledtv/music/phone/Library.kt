@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -235,92 +236,158 @@ private fun TrackList(repo: NavidromeRepository, pp: PhonePlayer, album: AlbumDt
 // ───────────────────────── Settings / first-run login ─────────────────────────
 
 @Composable
+private fun SectionHeader(text: String) =
+    Text(text.uppercase(), color = Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp,
+        modifier = Modifier.padding(start = 6.dp, top = 22.dp, bottom = 8.dp))
+
+@Composable
+private fun SettingsCard(content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) =
+    Column(
+        Modifier.fillMaxWidth().clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp)).background(Panel).padding(horizontal = 16.dp, vertical = 8.dp),
+        content = content,
+    )
+
+@Composable
+private fun SettingRow(title: String, subtitle: String? = null, note: String? = null, onClick: (() -> Unit)? = null, trailing: @Composable () -> Unit = {}) {
+    Row(
+        Modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable { onClick() } else Modifier).padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(end = 8.dp)) {
+            Text(title, color = OffWhite, fontSize = 16.sp)
+            if (subtitle != null) Text(subtitle, color = Dim, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp))
+            if (note != null) Text(note, color = Accent, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+        }
+        trailing()
+    }
+}
+
+@Composable
+private fun Divider() = Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0xFF2A2A2A)))
+
+@Composable
 fun SettingsScreen(
     initial: ServerConfig?, repo: NavidromeRepository?, mobileOnly: Boolean,
     onMobileOnly: (Boolean) -> Unit, onSaved: (ServerConfig) -> Unit, onBack: (() -> Unit)?,
 ) {
-    var url by remember { mutableStateOf(initial?.url.orEmpty()) }
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    var home by remember { mutableStateOf(Prefs.home(ctx)) }
+    var remote by remember { mutableStateOf(Prefs.remote(ctx)) }
     var user by remember { mutableStateOf(initial?.username.orEmpty()) }
     var pass by remember { mutableStateOf(initial?.password.orEmpty()) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var homeTest by remember { mutableStateOf<String?>(null) }
+    var remoteTest by remember { mutableStateOf<String?>(null) }
     var refreshing by remember { mutableStateOf(false) }
     var refreshNote by remember { mutableStateOf<String?>(null) }
+    var quality by remember { mutableIntStateOf(Prefs.quality(ctx)) }
     val scope = rememberCoroutineScope()
+
+    suspend fun test(raw: String): String {
+        val u = Prefs.normalize(raw)
+        return try { NavidromeRepository(ServerConfig(u, user.trim(), pass)).ping(); "Connected" }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) { friendlyError(e) }
+    }
+    fun commit() {
+        Prefs.saveConnections(ctx, home, remote, user.trim(), pass)
+        onSaved(Prefs.load(ctx)!!)
+    }
+    val fieldShape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp)
+
     Column(Modifier.fillMaxSize()) {
         TopBar(if (initial == null) "Connect to Navidrome" else "Settings", onBack)
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            OutlinedTextField(url, { url = it }, label = { Text("Server address (e.g. 192.168.1.10:4533)") }, singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(user, { user = it }, label = { Text("Username") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(pass, { pass = it }, label = { Text("Password") }, singleLine = true,
-                visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
-            Button(
-                enabled = !busy && url.isNotBlank() && user.isNotBlank(),
-                onClick = {
-                    busy = true; error = null
-                    val cfg = ServerConfig(url.trim(), user.trim(), pass)
-                    scope.launch {
-                        try { NavidromeRepository(cfg).ping(); onSaved(cfg) }
-                        catch (e: CancellationException) { throw e }
-                        catch (e: Exception) { error = friendlyError(e) }
-                        finally { busy = false }
-                    }
-                },
-            ) { Text(if (busy) "Connecting…" else "Save & connect") }
-            error?.let { Text(it, color = Color(0xFFFF6B6B), fontSize = 14.sp) }
-
-            if (repo != null) {
+        Column(
+            Modifier.fillMaxSize().verticalScroll(androidx.compose.foundation.rememberScrollState())
+                .padding(horizontal = 16.dp).padding(bottom = 32.dp),
+        ) {
+            SectionHeader("Connection")
+            SettingsCard {
+                if (Endpoint.label.isNotBlank()) {
+                    SettingRow("Currently connected via", note = null) { Text(Endpoint.label, color = Accent, fontWeight = FontWeight.Bold) }
+                    Divider()
+                }
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(home, { home = it; homeTest = null }, label = { Text("Home address") },
+                    placeholder = { Text("192.168.1.18:4533") }, singleLine = true, shape = fieldShape,
+                    supportingText = { Text(homeTest ?: "Used on your home Wi-Fi", color = if (homeTest == "Connected") Accent else Dim) },
+                    trailingIcon = { if (home.isNotBlank()) TextButton(enabled = user.isNotBlank(), onClick = { scope.launch { homeTest = "Testing…"; homeTest = test(home) } }) { Text("Test") } },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(remote, { remote = it; remoteTest = null }, label = { Text("Remote address") },
+                    placeholder = { Text("music.example.com") }, singleLine = true, shape = fieldShape,
+                    supportingText = { Text(remoteTest ?: "Used everywhere else (mobile data, other Wi-Fi)", color = if (remoteTest == "Connected") Accent else Dim) },
+                    trailingIcon = { if (remote.isNotBlank()) TextButton(enabled = user.isNotBlank(), onClick = { scope.launch { remoteTest = "Testing…"; remoteTest = test(remote) } }) { Text("Test") } },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(user, { user = it }, label = { Text("Username") }, singleLine = true, shape = fieldShape, modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(8.dp))
+                OutlinedTextField(pass, { pass = it }, label = { Text("Password") }, singleLine = true, shape = fieldShape,
+                    visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(4.dp))
+                Text("Save one address to always use it, or both to use Home on your home Wi-Fi and switch to Remote automatically when you leave.",
+                    color = Dim, fontSize = 12.sp, modifier = Modifier.padding(vertical = 8.dp))
                 Button(
-                    enabled = !refreshing,
+                    enabled = !busy && (home.isNotBlank() || remote.isNotBlank()) && user.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
                     onClick = {
-                        refreshing = true; refreshNote = null
+                        busy = true; error = null
                         scope.launch {
-                            refreshNote = try { repo.refreshLibrary() }
-                            catch (e: CancellationException) { throw e }
-                            catch (e: Exception) { "Refresh failed: ${friendlyError(e)}" }
-                            finally { refreshing = false }
+                            try {
+                                homeTest = if (home.isNotBlank()) test(home) else null
+                                remoteTest = if (remote.isNotBlank()) test(remote) else null
+                                if (homeTest == "Connected" || remoteTest == "Connected") commit()
+                                else error = "Neither address could be reached from here."
+                            } finally { busy = false }
                         }
                     },
-                ) { Text(if (refreshing) "Checking server…" else "Refresh library") }
-                refreshNote?.let { Text(it, color = Color(0xFFBBBBBB), fontSize = 14.sp) }
+                ) { Text(if (busy) "Connecting…" else "Save & connect") }
+                if (error != null) {
+                    Text(error!!, color = Color(0xFFFF6B6B), fontSize = 13.sp)
+                    TextButton(onClick = { commit() }) { Text("Save anyway") }
+                }
             }
 
-            Spacer(Modifier.height(8.dp))
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("Mobile data only", color = OffWhite, fontSize = 17.sp)
-                    Text("Never use Wi-Fi, even when connected. A server that is only reachable on your home Wi-Fi will not work.", color = Dim, fontSize = 12.sp)
-                    if (mobileOnly && NetPolicy.status.isNotBlank()) Text(NetPolicy.status, color = Accent, fontSize = 12.sp)
+            SectionHeader("Library")
+            SettingsCard {
+                if (repo != null) {
+                    SettingRow(
+                        "Refresh library", "Ask the server to scan for new music and reload.",
+                        note = refreshNote,
+                        onClick = if (refreshing) null else ({
+                            refreshing = true; refreshNote = null
+                            scope.launch {
+                                refreshNote = try { repo.refreshLibrary() }
+                                catch (e: CancellationException) { throw e }
+                                catch (e: Exception) { "Refresh failed: ${friendlyError(e)}" }
+                                finally { refreshing = false }
+                            }
+                        }),
+                    ) { if (refreshing) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = Accent) }
+                    Divider()
                 }
-                androidx.compose.material3.Switch(checked = mobileOnly, onCheckedChange = onMobileOnly)
+                SettingRow(
+                    "Save library on this phone",
+                    "Stores every artist, album, track list and cover so the app and Android Auto open instantly, even with poor signal. Repeats daily on Wi-Fi.",
+                    note = LibrarySync.status.takeIf { it.isNotBlank() },
+                    onClick = { LibrarySync.start(ctx) },
+                )
             }
-            val qctx = androidx.compose.ui.platform.LocalContext.current
-            Row(
-                Modifier.fillMaxWidth().clickable { LibrarySync.start(qctx) }.padding(vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Save library on this phone", color = OffWhite, fontSize = 17.sp)
-                    Text("Stores every artist, album, track list and cover so the app and Android Auto open instantly, even with poor signal. Best done on Wi-Fi; repeats daily on Wi-Fi.", color = Dim, fontSize = 12.sp)
-                    if (LibrarySync.status.isNotBlank()) Text(LibrarySync.status, color = Accent, fontSize = 12.sp)
-                }
-            }
-            var quality by remember { mutableIntStateOf(Prefs.quality(qctx)) }
-            Row(
-                Modifier.fillMaxWidth().clickable {
-                    val opts = StreamQuality.options
-                    quality = opts[(opts.indexOf(quality) + 1) % opts.size]
-                    Prefs.setQuality(qctx, quality)
-                }.padding(vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Streaming quality", color = OffWhite, fontSize = 17.sp)
-                    Text("Tap to change. Lighter settings start sooner on mobile data. Applies to songs queued from now on.", color = Dim, fontSize = 12.sp)
-                }
-                Text(StreamQuality.label(quality), color = Accent, fontSize = 13.sp, modifier = Modifier.padding(start = 8.dp))
+
+            SectionHeader("Playback & data")
+            SettingsCard {
+                SettingRow(
+                    "Streaming quality", "Lighter settings start sooner on mobile data. Applies to songs queued from now on.",
+                    onClick = {
+                        val opts = StreamQuality.options
+                        quality = opts[(opts.indexOf(quality) + 1) % opts.size]
+                        Prefs.setQuality(ctx, quality)
+                    },
+                ) { Text(StreamQuality.label(quality), color = Accent, fontSize = 13.sp, textAlign = TextAlign.End, modifier = Modifier.width(110.dp)) }
+                Divider()
+                SettingRow(
+                    "Mobile data only", "Never use Wi-Fi, even when connected. Uses your Remote address.",
+                    note = if (mobileOnly) NetPolicy.status.takeIf { it.isNotBlank() } else null,
+                ) { androidx.compose.material3.Switch(checked = mobileOnly, onCheckedChange = onMobileOnly) }
             }
         }
     }
