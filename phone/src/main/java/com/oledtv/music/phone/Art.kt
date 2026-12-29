@@ -137,60 +137,9 @@ class ArtProvider : ContentProvider() {
 
     override fun onCreate() = true
 
-    private fun numberFile(ctx: Context, n: Int): File {
-        val f = File(File(ctx.cacheDir, "art").apply { mkdirs() }, "num_$n.png")
-        if (!f.exists() || f.length() == 0L) {
-            val px = 160
-            val bmp = android.graphics.Bitmap.createBitmap(px, px, android.graphics.Bitmap.Config.ARGB_8888)
-            val c = android.graphics.Canvas(bmp)
-            c.drawColor(0xFF2B2B2B.toInt())
-            val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                color = 0xFFFFFFFF.toInt(); textAlign = android.graphics.Paint.Align.CENTER
-                typeface = android.graphics.Typeface.DEFAULT_BOLD
-                textSize = if (n < 100) px * 0.55f else px * 0.4f
-            }
-            c.drawText(n.toString(), px / 2f, px / 2f - (paint.descent() + paint.ascent()) / 2f, paint)
-            val tmp = File.createTempFile("num", ".tmp", f.parentFile)
-            tmp.outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
-            tmp.renameTo(f)
-        }
-        return f
-    }
-
-    /** A plain tile, so a failed download never leaves Auto showing the previous (wrong) cover. */
-    private fun placeholder(ctx: Context): File {
-        val f = File(File(ctx.cacheDir, "art").apply { mkdirs() }, "placeholder.png")
-        if (!f.exists() || f.length() == 0L) {
-            val bmp = android.graphics.Bitmap.createBitmap(64, 64, android.graphics.Bitmap.Config.ARGB_8888)
-            android.graphics.Canvas(bmp).drawColor(0xFF2B2B2B.toInt())
-            val tmp = File.createTempFile("ph", ".tmp", f.parentFile)
-            tmp.outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
-            tmp.renameTo(f)
-        }
-        return f
-    }
-
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
         val ctx = context ?: throw FileNotFoundException()
-        val seg = uri.pathSegments
-        val file: File = try {
-            when {
-                seg.size >= 2 && seg[0] == "num" -> numberFile(ctx, seg[1].toIntOrNull() ?: 0)
-                seg.size >= 2 && seg[0] == "c" -> {
-                    val size = (uri.getQueryParameter("s")?.toIntOrNull() ?: SIZE).coerceIn(64, 1000)
-                    val repo = Repos.get(ctx) ?: throw FileNotFoundException()
-                    val big = CoverStore.file(ctx, seg[1], size)
-                    val small = CoverStore.file(ctx, seg[1], SIZE)
-                    if (size > SIZE && !(big.exists() && big.length() > 0L) && small.exists() && small.length() > 0L) {
-                        // Show what we already have right now; fetch the larger one quietly for next time.
-                        Thread { try { CoverStore.get(ctx, repo, seg[1], size) } catch (_: Exception) { } }.start()
-                        small
-                    } else CoverStore.get(ctx, repo, seg[1], size)
-                }
-                else -> throw FileNotFoundException()
-            }
-        } catch (e: IOException) { placeholder(ctx) }
-        return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        return ParcelFileDescriptor.open(artFileFor(ctx, uri), ParcelFileDescriptor.MODE_READ_ONLY)
     }
 
     override fun getType(uri: Uri) = "image/*"
@@ -198,4 +147,97 @@ class ArtProvider : ContentProvider() {
     override fun insert(uri: Uri, values: ContentValues?): Uri? = null
     override fun delete(uri: Uri, s: String?, a: Array<String>?) = 0
     override fun update(uri: Uri, v: ContentValues?, s: String?, a: Array<String>?) = 0
+}
+
+// ───────────── shared by the content provider, the session's bitmap loader and the browse lists ─────────────
+
+internal fun numberFile(ctx: Context, n: Int): File {
+    val f = File(File(ctx.cacheDir, "art").apply { mkdirs() }, "num_$n.png")
+    if (!f.exists() || f.length() == 0L) {
+        val px = 160
+        val bmp = android.graphics.Bitmap.createBitmap(px, px, android.graphics.Bitmap.Config.ARGB_8888)
+        val c = android.graphics.Canvas(bmp)
+        c.drawColor(0xFF2B2B2B.toInt())
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFFFFFFFF.toInt(); textAlign = android.graphics.Paint.Align.CENTER
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            textSize = if (n < 100) px * 0.55f else px * 0.4f
+        }
+        c.drawText(n.toString(), px / 2f, px / 2f - (paint.descent() + paint.ascent()) / 2f, paint)
+        val tmp = File.createTempFile("num", ".tmp", f.parentFile)
+        tmp.outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        tmp.renameTo(f)
+    }
+    return f
+}
+
+/** A plain tile, so a failed download never leaves Auto showing the previous (wrong) cover. */
+internal fun placeholderFile(ctx: Context): File {
+    val f = File(File(ctx.cacheDir, "art").apply { mkdirs() }, "placeholder.png")
+    if (!f.exists() || f.length() == 0L) {
+        val bmp = android.graphics.Bitmap.createBitmap(64, 64, android.graphics.Bitmap.Config.ARGB_8888)
+        android.graphics.Canvas(bmp).drawColor(0xFF2B2B2B.toInt())
+        val tmp = File.createTempFile("ph", ".tmp", f.parentFile)
+        tmp.outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        tmp.renameTo(f)
+    }
+    return f
+}
+
+/** Resolves one of our art URIs to a local image file (downloading if needed); never throws for a bad cover. */
+internal fun artFileFor(ctx: Context, uri: Uri): File {
+    val seg = uri.pathSegments
+    return try {
+        when {
+            seg.size >= 2 && seg[0] == "num" -> numberFile(ctx, seg[1].toIntOrNull() ?: 0)
+            seg.size >= 2 && seg[0] == "c" -> {
+                val size = (uri.getQueryParameter("s")?.toIntOrNull() ?: ArtProvider.SIZE).coerceIn(64, 1000)
+                val repo = Repos.get(ctx) ?: throw FileNotFoundException()
+                val big = CoverStore.file(ctx, seg[1], size)
+                val small = CoverStore.file(ctx, seg[1], ArtProvider.SIZE)
+                if (size > ArtProvider.SIZE && !(big.exists() && big.length() > 0L) && small.exists() && small.length() > 0L) {
+                    Thread { try { CoverStore.get(ctx, repo, seg[1], size) } catch (_: Exception) { } }.start()
+                    small
+                } else CoverStore.get(ctx, repo, seg[1], size)
+            }
+            else -> throw FileNotFoundException()
+        }
+    } catch (e: IOException) { placeholderFile(ctx) }
+}
+
+/** Bytes of an already-saved image for a browse item (no network), or null if it is not saved yet. */
+internal fun savedArtBytes(ctx: Context, uri: Uri?): ByteArray? {
+    val seg = uri?.pathSegments ?: return null
+    val f = when {
+        seg.size >= 2 && seg[0] == "num" -> numberFile(ctx, seg[1].toIntOrNull() ?: 0)
+        seg.size >= 2 && seg[0] == "c" -> CoverStore.file(ctx, seg[1], ArtProvider.SIZE)
+        else -> return null
+    }
+    return try { if (f.exists() && f.length() in 1..60_000) f.readBytes() else null } catch (_: IOException) { null }
+}
+
+/**
+ * Gives the media session its images straight from our own files, in-process. Android Auto's Now Playing and the
+ * notification then get a ready bitmap instead of having to fetch a URI themselves.
+ */
+@androidx.media3.common.util.UnstableApi
+class ArtBitmapLoader(private val ctx: Context) : androidx.media3.common.util.BitmapLoader {
+    private val exec = java.util.concurrent.Executors.newFixedThreadPool(3)
+
+    private fun run(block: () -> android.graphics.Bitmap): com.google.common.util.concurrent.ListenableFuture<android.graphics.Bitmap> {
+        val fut = com.google.common.util.concurrent.SettableFuture.create<android.graphics.Bitmap>()
+        exec.execute { try { fut.set(block()) } catch (t: Throwable) { fut.setException(t) } }
+        return fut
+    }
+
+    override fun supportsMimeType(mimeType: String) = mimeType.startsWith("image/")
+
+    override fun decodeBitmap(data: ByteArray) = run {
+        android.graphics.BitmapFactory.decodeByteArray(data, 0, data.size) ?: throw IOException("Could not decode image")
+    }
+
+    override fun loadBitmap(uri: Uri) = run {
+        val f = if (uri.authority == ArtProvider.AUTH) artFileFor(ctx, uri) else throw IOException("Unsupported image address")
+        android.graphics.BitmapFactory.decodeFile(f.path) ?: throw IOException("Could not decode image")
+    }
 }

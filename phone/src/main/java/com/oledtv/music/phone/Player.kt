@@ -250,9 +250,28 @@ class PlaybackService : MediaLibraryService() {
                         }
                         else -> emptyList()
                     }
-                    val from = (page * pageSize).coerceAtMost(items.size)
-                    val to = if (pageSize <= 0) items.size else (from + pageSize).coerceAtMost(items.size)
-                    out.set(LibraryResult.ofItemList(ImmutableList.copyOf(items.subList(from, to)), params))
+                    // Hand Auto the thumbnails themselves (from our saved files) rather than only an address to fetch;
+                    // any that are not saved yet are downloaded now for next time.
+                    val missing = ArrayList<String>()
+                    val withArt = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        items.map { m ->
+                            val uri = m.mediaMetadata.artworkUri
+                            val bytes = savedArtBytes(this@PlaybackService, uri)
+                            if (bytes != null) {
+                                m.buildUpon().setMediaMetadata(m.mediaMetadata.buildUpon().setArtworkData(bytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER).build()).build()
+                            } else {
+                                val seg = uri?.pathSegments
+                                if (seg != null && seg.size >= 2 && seg[0] == "c") missing += seg[1]
+                                m
+                            }
+                        }
+                    }
+                    if (missing.isNotEmpty()) scope.launch(Dispatchers.IO) {
+                        missing.distinct().take(120).forEach { id -> try { CoverStore.get(this@PlaybackService, repo, id, ArtProvider.SIZE) } catch (_: Exception) { } }
+                    }
+                    val from = (page * pageSize).coerceAtMost(withArt.size)
+                    val to = if (pageSize <= 0) withArt.size else (from + pageSize).coerceAtMost(withArt.size)
+                    out.set(LibraryResult.ofItemList(ImmutableList.copyOf(withArt.subList(from, to)), params))
                 } catch (e: Exception) {
                     out.set(LibraryResult.ofError(LibraryResult.RESULT_ERROR_UNKNOWN))
                 }
@@ -306,7 +325,7 @@ class PlaybackService : MediaLibraryService() {
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        session = MediaLibrarySession.Builder(this, PhonePlayer.get(this).player, callback).setSessionActivity(open).build()
+        session = MediaLibrarySession.Builder(this, PhonePlayer.get(this).player, callback).setBitmapLoader(ArtBitmapLoader(this)).setSessionActivity(open).build()
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = session
